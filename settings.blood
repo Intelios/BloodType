@@ -13,7 +13,6 @@ const LEFT_MIN: f32 = 140.0
 const TERM_W: f32 = 560.0
 const TERM_MIN: f32 = 240.0
 const EDITOR_MIN: f32 = 200.0
-/// Height of the bars along the top. Also leaves room for the window buttons.
 /// The bar across the top. macOS centres the window buttons for this height.
 const BAR_H: f32 = 32.0
 const TREE_ROW_H: f32 = 24.0
