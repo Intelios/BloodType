@@ -173,6 +173,7 @@ fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
             v.on_click(.ShowDoc(i))
             v.describe(if shown { ui.SELECTED } else { 0 }, d.name)
             if d.buf.dirty() { v.system_symbol("unsaved", "circle.fill", 8.0, 7.0, 0, .Color(m.look.caret)) }
+            draw_icon(m, mut v, file_icon(d.name))
             v.text_box("name", d.name, .Fill, .Hug, if shown { on_text } else { off_text })
             close_button(mut v, m.look, "Close file", .CloseDoc(i))
         }
@@ -220,11 +221,10 @@ fn draw_find(m: Model, d: Doc, query: str, mut v: ui.View<Msg>) {
 
 fn draw_editor(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
-    // With the left column hidden, the window buttons sit over this bar.
-    let left = if m.left_open { 8.0 } else { 78.0 }
+    let left = if m.left_open { 8.0 } else { LIGHTS_W }
     v.col("editor", ui.Box { w: .Fixed { pt: a.editor.w }, h: .Fill }) { mut v =>
         v.row("editor_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets { left, top: 0.0, right: 8.0, bottom: 0.0 }, style: bar }) { mut v =>
-            v.decorative()
+            draw_focus(m, mut v, a.editor.w, m.focus != .Term && m.shown_doc() is .Some(_))
             draw_doc_tabs(m, mut v)
         }
         if m.shown_doc() is .Some(i) {

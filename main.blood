@@ -147,6 +147,7 @@ fn App.new_file(mut app: App) needs { Sys } {
 fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
     if i >= app.m.projects.len() { return }
     app.m.active = i
+    app.m.reveal_tile()
     app.enter_project()
     app.sync_terms(mux, now)
     let _ = app.sh.set_title(app.m.projects[i].name)
@@ -164,7 +165,7 @@ fn App.add_project(mut app: App, mux: view Mux, now: u64) needs { Sys } {
     for path in paths {
         shown = match app.m.project_at(path) {
             .Some(i) => i
-            .None => { app.m.projects.push(Project.at(path)); app.m.projects.len() - 1 }
+            .None => { app.m.add_project(path); app.m.projects.len() - 1 }
         }
     }
     app.show_project(mux, shown, now)
@@ -209,6 +210,7 @@ fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys 
     while app.m.projects[i].terms.len() > 0 { app.drop_term(mux, i, 0) }
     let _ = app.m.projects.try_remove(i)
     app.m.active = after_close(app.m.active, i, app.m.projects.len())
+    app.m.reveal_tile()
     app.enter_project()
     app.sync_terms(mux, now)
 }
@@ -296,6 +298,8 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
     let a = areas(app.m)
     app.x = ev.a.to_f32() / 16.0
     app.y = ev.b.to_f32() / 16.0
+    let hover = app.m.tile_at(app.x, app.y)
+    if hover != app.m.hover { app.m.hover = hover; app.m.dirty = true }
     let in_term = inside(a.term, app.x, app.y)
     let in_text = app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)
     if ev.kind == ui.engine.EV_DOWN {
@@ -314,7 +318,7 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         }
     }
     match app.grab {
-        .DivLeft => { app.m.left_w = clamp(app.x, LEFT_MIN, app.m.w); app.sync_terms(mux, now) }
+        .DivLeft => { app.m.left_w = clamp(app.x - RAIL_W, LEFT_MIN, app.m.w); app.sync_terms(mux, now) }
         .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.sync_terms(mux, now) }
         .Term => app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now)
         .Text => app.text_pointer(ev, now)
@@ -346,6 +350,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         if w > 0.0 && h > 0.0 {
             app.m.w = w
             app.m.h = h
+            app.m.scroll_rail(0.0)
             app.chrome_input(ev)
             app.sync_terms(mux, now)
         }
@@ -355,7 +360,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         app.m.win_focused = k == ui.engine.EV_FOCUS
         app.grab = .None
         app.tracker = ui.terminal.InputTracker.new()
-        if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.chrome_input(ev) }
+        if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.m.hover = .None; app.chrome_input(ev) }
         app.sync_terms(mux, now)
         return
     }
@@ -365,6 +370,11 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
         else if app.m.shown_doc() is .Some(i) && inside(text_area(app.m), app.x, app.y) {
             app.m.projects[app.m.active].docs[i].y -= ev.b.to_f32() / 16.0
+            app.m.dirty = true
+        }
+        else if app.x < RAIL_W {
+            app.m.scroll_rail(-ev.b.to_f32() / 16.0)
+            app.m.hover = app.m.tile_at(app.x, app.y)
             app.m.dirty = true
         }
         else if inside(a.tree, app.x, app.y) && app.m.has_project() {
@@ -447,6 +457,7 @@ fn App.present(mut app: App, now: u64) needs { Sys } {
         if app.m.projects[p].terms[t].pane.dirty { app.m.dirty = true }
         app.m.projects[p].terms[t].pane.dirty = false
     }
+    if app.m.dirty { app.ready_icons() }
     let retry = app.sh.has_pending_submit()
     if !app.m.dirty && !retry { return }
     let kind: ui.engine.FrameKind = .Idle
@@ -496,6 +507,7 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
     if (Shim.is_dark() == 1) != app.m.look.dark { app.set_look(!app.m.look.dark) }
     app.enter_project()
+    app.m.reveal_tile()
     if app.m.has_project() { let _ = app.sh.set_title(app.m.projects[app.m.active].name) }
     app.sync_terms(mux, std.sys.Clock.now())
     while app.open {
@@ -544,7 +556,7 @@ fn open_app() -> Option<App> needs { Sys } {
     restore(mut m)
     for path in std.os.args() {
         if !path.starts_with("/") { continue }
-        if m.project_at(path) is .Some(i) { m.active = i } else { m.projects.push(Project.at(path)); m.active = m.projects.len() - 1 }
+        if m.project_at(path) is .Some(i) { m.active = i } else { m.add_project(path); m.active = m.projects.len() - 1 }
     }
     .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new() })
 }

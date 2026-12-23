@@ -1,4 +1,4 @@
-// Draws the app icon: a drop on a dark tile. Usage: swift scripts/icon.swift out.icns
+// Draws the app icon: a drop with a T in it, on a dark tile. Usage: swift scripts/icon.swift out.icns
 import AppKit
 
 func draw(_ px: Int) -> Data {
@@ -17,9 +17,10 @@ func draw(_ px: Int) -> Data {
     drop.curve(to: NSPoint(x: 322, y: 430), controlPoint1: NSPoint(x: 407, y: 240), controlPoint2: NSPoint(x: 322, y: 325))
     drop.curve(to: NSPoint(x: 512, y: 800), controlPoint1: NSPoint(x: 322, y: 560), controlPoint2: NSPoint(x: 452, y: 690))
     NSGradient(starting: NSColor(red: 0.93, green: 0.27, blue: 0.27, alpha: 1), ending: NSColor(red: 0.66, green: 0.08, blue: 0.12, alpha: 1))!.draw(in: drop, angle: -90)
-    // A text cursor cut into the drop.
+    // A T cut into the drop.
     NSColor(red: 0.09, green: 0.09, blue: 0.09, alpha: 1).setFill()
-    NSBezierPath(roundedRect: NSRect(x: 490, y: 330, width: 44, height: 220), xRadius: 14, yRadius: 14).fill()
+    NSBezierPath(roundedRect: NSRect(x: 404, y: 490, width: 216, height: 58), xRadius: 14, yRadius: 14).fill()
+    NSBezierPath(roundedRect: NSRect(x: 483, y: 310, width: 58, height: 230), xRadius: 14, yRadius: 14).fill()
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }

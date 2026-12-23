@@ -1,0 +1,71 @@
+namespace bloodtype
+
+test "files get icons the way Zed picks them" {
+    assert file_icon("main.rs") == "rust"
+    assert file_icon("README.md") == "readme"
+    assert file_icon("notes.md") == "markdown"
+    assert file_icon("CLAUDE.md") == "claude"
+    assert file_icon("types.d.ts") == "typescript-def"
+    assert file_icon("main.blood") == "blood"
+    assert file_icon(".gitignore") == "git"
+    assert file_icon("PACKAGE.JSON") == "nodejs"
+    assert file_icon("mystery.zzz") == "file"
+    assert file_icon("") == "file"
+}
+
+test "folders do too, whatever dots and underscores surround them" {
+    assert folder_icon("src", false) == "folder-src"
+    assert folder_icon("src", true) == "folder-src-open"
+    assert folder_icon("__tests__", false) == folder_icon("tests", false)
+    assert folder_icon(".github", false) == "folder-github"
+    assert folder_icon("Zebra", true) == "folder-open"
+    assert folder_icon("__", false) == "folder"
+}
+
+test "every line of the tables can be found" {
+    for table in [ICON_NAMES, ICON_ENDS, ICON_FOLDERS] {
+        let n: u64 = 0
+        for line in table.lines() {
+            let parts = line.split("\t")
+            assert look_up(table, parts[0]) == .Some(parts[1].clone())
+            n += 1
+        }
+        assert n > 900
+    }
+}
+
+test "project tiles show sensible letters" {
+    assert initials("BloodType") == "BT"
+    assert initials("my-cool-app") == "MC"
+    assert initials("project-1") == "P1"
+    assert initials("Project 12") == "P12"
+    assert initials("Website 2026") == "W2"
+    assert initials("notes") == "No"
+    assert initials("API") == "AP"
+    assert initials("x") == "X"
+    assert initials("...") == "?"
+    assert initials("élan vital") == "éV"
+}
+
+test "new projects take colours nobody has yet" {
+    let m = test_model([])
+    for i in 0..TILE_COLORS.len() { m.add_project("/p${i}") }
+    for i in 0..TILE_COLORS.len() { assert m.projects[i].color == i }
+    let _ = m.projects.try_remove(3)
+    m.add_project("/again")
+    assert m.projects[m.projects.len() - 1].color == 3
+}
+
+test "the folder you are in is the one whose line lights up" {
+    provide { std.sys.MemFs } {
+        let p = sample()?
+        p.toggle_folder(0)
+        p.toggle_folder(1)
+        p.selected = "/p/docs/deep/x.txt"
+        assert current_folder(p) == (1, 2, 3)
+        p.selected = "/p/docs/a.md"
+        assert current_folder(p) == (0, 1, 5)
+        p.selected = "/p/zeta.md"
+        assert current_folder(p) == (0, 0, 0)
+    }
+}

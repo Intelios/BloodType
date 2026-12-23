@@ -23,6 +23,8 @@ struct Project {
     term: u64 = 0
     /// Terminals to start the first time this project is shown. Keeps launch light.
     asleep: u64 = 1
+    /// Which tile colour it has. See TILE_COLORS.
+    color: u64 = 0
     docs: Vec<Doc> = []
     doc: u64 = 0
     tree: Vec<Node> = []
@@ -55,6 +57,10 @@ struct Model {
     h: f32
     left_w: f32 = LEFT_W
     term_w: f32 = TERM_W
+    /// How far the project strip is scrolled, and the tile under the pointer.
+    rail_y: f32 = 0.0
+    hover: Option<u64> = .None
+    icons: Map<str, ui.ImageId> = Map.new()
     left_open: bool = true
     term_open: bool = true
     focus: Focus = .Term
@@ -90,27 +96,23 @@ fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 fn areas(m: Model) -> Areas {
-    let room = std.f32.max(0.0, m.w - EDITOR_MIN)
+    let room = std.f32.max(0.0, m.w - RAIL_W - EDITOR_MIN)
     let left = if m.left_open { clamp(m.left_w, LEFT_MIN, std.f32.max(LEFT_MIN, room * 0.5)) } else { 0.0 }
     let term = if m.term_open { clamp(m.term_w, TERM_MIN, std.f32.max(TERM_MIN, room - left)) } else { 0.0 }
     let line_l = if m.left_open { 1.0 } else { 0.0 }
     let line_t = if m.term_open { 1.0 } else { 0.0 }
-    let mid = std.f32.max(0.0, m.w - left - line_l - term - line_t)
+    let mid = std.f32.max(0.0, m.w - RAIL_W - left - line_l - term - line_t)
     let body = std.f32.max(0.0, m.h - BAR_H)
-    let top = BAR_H + projects_h(m) + 10.0
+    let top = BAR_H + 4.0
+    let x = RAIL_W + left + line_l
     Areas {
-        left: ui.Rect.new(0.0, 0.0, left, m.h)
-        tree: ui.Rect.new(0.0, top, left, std.f32.max(0.0, m.h - top))
-        editor: ui.Rect.new(left + line_l, BAR_H, mid, body)
-        term: ui.Rect.new(left + line_l + mid + line_t, BAR_H, term, body)
-        div_left: if m.left_open { left } else { -100.0 }
-        div_term: if m.term_open { left + line_l + mid } else { -100.0 }
+        left: ui.Rect.new(RAIL_W, 0.0, left, m.h)
+        tree: ui.Rect.new(RAIL_W, top, left, std.f32.max(0.0, m.h - top))
+        editor: ui.Rect.new(x, BAR_H, mid, body)
+        term: ui.Rect.new(x + mid + line_t, BAR_H, term, body)
+        div_left: if m.left_open { RAIL_W + left } else { -100.0 }
+        div_term: if m.term_open { x + mid } else { -100.0 }
     }
-}
-
-/// Height of the project list. Long lists scroll rather than push the tree away.
-fn projects_h(m: Model) -> f32 {
-    std.f32.min(m.projects.len().to_f32() * (ROW_H + 1.0), std.f32.max(0.0, m.h * 0.45))
 }
 
 /// Keeps a scroll position between the top and the last screenful.

@@ -16,7 +16,7 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp build/bloodtype "$APP/Contents/MacOS/BloodType"
-cp native/icon.icns "$APP/Contents/Resources/icon.icns"
+cp native/icon.icns native/icons.pack "$APP/Contents/Resources/"
 cp THIRD-PARTY.md "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

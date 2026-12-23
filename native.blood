@@ -12,6 +12,7 @@ extern service Shim {
     fn watch(path: std.ffi.CStr) = "bt_shim_watch";
     fn newest_child() -> i32 = "bt_shim_newest_child";
     fn busy(shell: i32) -> i32 = "bt_shim_busy";
+    fn icon(name: std.ffi.CStr, mut out: [u8], side: u64) -> i32 = "bt_shim_icon";
     fn ask(title: std.ffi.CStr, info: std.ffi.CStr, first: std.ffi.CStr, second: std.ffi.CStr) -> i32 = "bt_shim_ask";
 }
 

@@ -22,7 +22,7 @@ test "areas fill the window exactly" (seed: u64, mut t: std.Tape) {
     m.term_open = t.pick(2) == 1
     let a = areas(m)
     let lines = (if m.left_open { 1.0 } else { 0.0 }) + (if m.term_open { 1.0 } else { 0.0 })
-    assert std.f32.abs(a.left.w + a.editor.w + a.term.w + lines - m.w) < 0.01
+    assert std.f32.abs(a.left.w + a.editor.w + a.term.w + lines + RAIL_W - m.w) < 0.01
     assert a.editor.w >= 0.0
     assert !m.term_open || a.term.w >= TERM_MIN
 }

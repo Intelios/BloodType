@@ -1,0 +1,144 @@
+/// The strip of projects down the left edge: one coloured tile each.
+namespace bloodtype
+
+const RAIL_W: f32 = 54.0
+const TILE: f32 = 36.0
+const TILE_GAP: f32 = 8.0
+
+const TILE_COLORS: [u32; 8] = [0x3D6FD9, 0xC8453B, 0x3A8A45, 0x8A55CC, 0xC2761B, 0x1C8789, 0xBF4589, 0x637083]
+
+fn tile_color(i: u64) -> ui.Color { rgb(TILE_COLORS[i % TILE_COLORS.len()]) }
+
+/// The colour the fewest projects use so far.
+fn Model.free_color(m: Model) -> u64 {
+    let best: u64 = 0
+    let least = m.projects.len() + 1
+    for c in 0..TILE_COLORS.len() {
+        let n: u64 = 0
+        for p in m.projects { if p.color == c { n += 1 } }
+        if n < least { least = n; best = c }
+    }
+    best
+}
+
+fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn upper(b: u8) -> u8 { if b >= 'a' && b <= 'z' { b - 32 } else { b } }
+
+/// Two letters for a project: "BloodType" is BT, "my-app" is MA, "notes" is No, "Project 12" is P12.
+fn initials(name: str) -> str {
+    let starts: Vec<u64> = []
+    let prev: u8 = ' '
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !name.is_char_boundary(i) { prev = b; continue }
+        let hump = is_upper(b) && !is_upper(prev)
+        let number = is_digit(b) && !is_digit(prev)
+        if word_byte(b) && (!word_byte(prev) || hump || number) { starts.push(i) }
+        prev = b
+    }
+    if starts.is_empty() { return "?" }
+    let first = starts[0]
+    let after = std.text.next_grapheme(name, first)
+    let second = if starts.len() > 1 { starts[1] } else { after }
+    let out = std.bytes.Bytes.new()
+    for i in first..after { out.push_byte(upper(name.byte(i))) }
+    if second < name.len() && word_byte(name.byte(second)) {
+        let end = std.text.next_grapheme(name, second)
+        // Both digits of 12, but only the first of 2026.
+        let digits = second
+        while digits < name.len() && is_digit(name.byte(digits)) { digits += 1 }
+        if digits == second + 2 { end = digits }
+        for i in second..end { out.push_byte(if starts.len() > 1 { upper(name.byte(i)) } else { name.byte(i) }) }
+    }
+    out.into_str_lossy()
+}
+
+/// Top of tile `i`. One past the last project is the add button.
+fn tile_y(m: Model, i: u64) -> f32 { BAR_H + 4.0 + i.to_f32() * (TILE + TILE_GAP) - m.rail_y }
+
+/// The project tile under a point.
+fn Model.tile_at(m: Model, x: f32, y: f32) -> Option<u64> {
+    if x < 0.0 || x >= RAIL_W || y < BAR_H { return .None }
+    for i in 0..m.projects.len() { if y >= tile_y(m, i) && y < tile_y(m, i) + TILE { return .Some(i) } }
+    .None
+}
+
+fn Model.scroll_rail(mut m: Model, by: f32) {
+    let content = (m.projects.len() + 1).to_f32() * (TILE + TILE_GAP) + 4.0
+    m.rail_y = clamp_scroll(m.rail_y + by, content, m.h - BAR_H)
+}
+
+/// Brings the active project's tile into view.
+fn Model.reveal_tile(mut m: Model) {
+    let top = tile_y(m, m.active)
+    if top < BAR_H + 4.0 { m.scroll_rail(top - BAR_H - 4.0) }
+    if top + TILE + TILE_GAP > m.h { m.scroll_rail(top + TILE + TILE_GAP - m.h) }
+}
+
+fn draw_rail(m: Model, mut v: ui.View<Msg>) {
+    let look = m.look
+    v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.rail), clip_children: true }) }) { mut v =>
+        v.spacer("top", .Fill, .Fixed { pt: BAR_H })
+        let count = m.projects.len()
+        v.list("tiles", ui.Box { h: .Fill }, ui.ListAt { first: 0, end: count + 1, anchor: 0, top: 4.0 - m.rail_y - TILE_GAP * 0.5, sticky: .None, count: count + 1 }) { mut v =>
+            for i in 0..count { draw_tile(m, i, mut v) }
+            draw_add(m, mut v)
+        }
+    }
+}
+
+fn tile_row() -> ui.Box { ui.Box { h: .Fixed { pt: TILE + TILE_GAP }, align: .Center, justify: .Center } }
+
+fn draw_tile(m: Model, i: u64, mut v: ui.View<Msg>) {
+    let p = m.projects[i]
+    let on = i == m.active
+    let color = tile_color(p.color)
+    let quiet = ui.Color { a: 0.38, ..color }
+    let st = v.style(ui.Style {
+        radius: 10.0, bg: .Some(if on { color } else { quiet }), hover_bg: .Some(if on { color } else { ui.Color { a: 0.7, ..color } })
+    })
+    let text = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
+    v.row_ix(i, tile_row()) { mut v =>
+        // A bar on the edge marks the project you are in, as well as the stronger colour.
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0 + TILE_GAP * 0.5, 3.0, TILE - 14.0), fill: m.look.text, radius: 1.5 }) }
+        v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(.ShowProject(i))
+            v.describe(if on { ui.SELECTED } else { 0 }, p.name)
+            v.text("initials", initials(p.name), text)
+        }
+    }
+}
+
+fn draw_add(m: Model, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
+    v.row("add_row", tile_row()) { mut v =>
+        v.row("add", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.on_click(.AddProject)
+            v.describe(0, "Add project")
+            v.system_symbol("icon", "plus", 16.0, 14.0, 0, .Color(m.look.muted))
+        }
+    }
+}
+
+/// The full name of the project under the pointer, beside its tile.
+fn draw_tile_name(m: Model, i: u64, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { overlay: true, blocks_input: false, radius: 7.0, bg: .Some(m.look.selected), border_w: 1.0, border: .Some(m.look.border) })
+    let name = text_style(mut v, m.look.text, UI_PT, ui.FACE_MEDIUM)
+    let hint = text_style(mut v, m.look.muted, UI_PT - 2.0, ui.FACE_REGULAR)
+    let pad = ui.Insets { left: RAIL_W + 4.0, top: std.f32.max(0.0, tile_y(m, i) + (TILE - 28.0) * 0.5), right: 0.0, bottom: 0.0 }
+    v.col("tile_name", ui.Box { h: .Fill, pad }) { mut v =>
+        v.row("card", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: card }) { mut v =>
+            v.text("name", m.projects[i].name, name)
+            if i < 9 { v.text("key", "⌘${i + 1}", hint) }
+        }
+    }
+}
+
+fn Model.add_project(mut m: Model, path: str) {
+    let p = Project.at(path)
+    p.color = m.free_color()
+    m.projects.push(move p)
+}

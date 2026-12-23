@@ -56,3 +56,15 @@ test "a file deleted since last time is left out" {
         assert round_trip(m)?.projects[0].docs.is_empty()
     }
 }
+
+test "a session saved before projects had colours still loads" {
+    provide { std.sys.MemFs } {
+        let old = "{\"projects\":[{\"path\":\"/a\",\"terms\":2,\"docs\":[],\"doc\":0,\"open\":[],\"selected\":\"\"},{\"path\":\"/b\",\"terms\":1,\"docs\":[],\"doc\":0,\"open\":[],\"selected\":\"\"}],\"active\":1,\"left_w\":230,\"term_w\":638,\"left_open\":true,\"term_open\":true}"
+        let back = test_model([])
+        recall(std.json.decode<Saved>(old)?, mut back)
+        assert back.projects.len() == 2
+        assert back.active == 1
+        assert back.projects[0].color == 0
+        assert back.projects[1].color == 1
+    }
+}

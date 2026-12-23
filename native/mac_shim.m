@@ -104,6 +104,46 @@ int32_t bt_shim_busy(int32_t shell) {
     return p.e_tpgid != 0 && p.e_tpgid != p.pbi_pgid;
 }
 
+// Draws one icon from icons.pack into `out`, `side` by `side` pixels of straight-alpha RGBA.
+// The pack is a run of "name length\n<svg>\n". It stays on disk: macOS pages in only what is read.
+int32_t bt_shim_icon(const char *name, uint8_t *out, uint64_t len, uint64_t side) {
+    static NSData *pack;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSBundle.mainBundle pathForResource:@"icons" ofType:@"pack"] ?: @"native/icons.pack";
+        pack = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedAlways error:nil];
+    });
+    if (len < side * side * 4) return 0;
+    const char *at = pack.bytes, *end = at + pack.length;
+    size_t want = strlen(name);
+    while (at < end) {
+        const char *space = memchr(at, ' ', (size_t)(end - at));
+        const char *line = space ? memchr(space, '\n', (size_t)(end - space)) : NULL;
+        if (!line) return 0;
+        size_t size = strtoul(space + 1, NULL, 10);
+        if (size > (size_t)(end - line - 1)) return 0;
+        if ((size_t)(space - at) == want && memcmp(at, name, want) == 0) {
+            @autoreleasepool {
+                NSImage *image = [[NSImage alloc] initWithData:[NSData dataWithBytes:line + 1 length:size]];
+                CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGContextRef cg = CGBitmapContextCreate(out, side, side, 8, side * 4, srgb, kCGImageAlphaPremultipliedLast);
+                CGColorSpaceRelease(srgb);
+                if (!image || !cg) { CGContextRelease(cg); return 0; }
+                [NSGraphicsContext saveGraphicsState];
+                NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+                [image drawInRect:NSMakeRect(0, 0, side, side)];
+                [NSGraphicsContext restoreGraphicsState];
+                CGContextRelease(cg);
+            }
+            for (uint8_t *p = out; p < out + side * side * 4; p += 4)
+                if (p[3] && p[3] != 255) for (int i = 0; i < 3; i++) p[i] = (uint8_t)MIN(255, p[i] * 255 / p[3]);
+            return 1;
+        }
+        at = line + 1 + size + 1;
+    }
+    return 0;
+}
+
 // A question with one or two choices and Cancel. Returns 0 or 1 for the choice, 2 for Cancel.
 int32_t bt_shim_ask(const char *title, const char *info, const char *first, const char *second) {
     @autoreleasepool {

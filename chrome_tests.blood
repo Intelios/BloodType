@@ -15,7 +15,8 @@ fn click(mut w: ui.Scene<Msg>, mut m: Model, x: f32, y: f32) {
 test "clicking a project asks to show it" {
     let m = test_model(["/a", "/b", "/c"])
     let w = stage(m)
-    click(mut w, mut m, 60.0, BAR_H + (ROW_H + 1.0) * 1.5)
+    click(mut w, mut m, RAIL_W * 0.5, tile_y(m, 1) + TILE * 0.5)
+    assert m.tile_at(RAIL_W * 0.5, tile_y(m, 1) + TILE * 0.5) == .Some(1)
     assert m.pending.len() == 1
     assert m.pending[0] == .ShowProject(1)
 }
@@ -26,7 +27,7 @@ test "tree lines are clickable where they are drawn, even when scrolled" {
     m.projects[0].tree_y = 100.0 * TREE_ROW_H + 7.0
     let w = stage(m)
     let a = areas(m)
-    click(mut w, mut m, 60.0, a.tree.y + TREE_ROW_H * 3.5 - 7.0)
+    click(mut w, mut m, a.tree.x + 60.0, a.tree.y + TREE_ROW_H * 3.5 - 7.0)
     assert m.pending.len() == 1
     assert m.pending[0] == .TreeRow(103)
 }

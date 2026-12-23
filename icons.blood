@@ -1,0 +1,96 @@
+/// Which icon a file or folder gets, by the same rules as Zed: the whole name first, then the
+/// longest ending. The pictures are drawn once each, when first needed.
+namespace bloodtype
+
+const ICON_PT: f32 = 16.0
+/// Blood holds 256 images at most, and terminals may want some of them.
+const ICONS_MAX: u64 = 150
+
+/// Finds `key` in a table of "key, tab, value" lines kept in byte order.
+fn look_up(table: str, key: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let start = lo + (hi - lo) / 2
+        while start > lo && table.byte(start - 1) != '\n' { start -= 1 }
+        let tab = std.text.find_byte_in(table, start, hi, '\t')
+        let end = std.text.find_byte_in(table, start, hi, '\n')
+        match table[start..tab].cmp(key) {
+            .Equal => return .Some(table[tab + 1..end].clone())
+            .Less => lo = end + 1
+            .Greater => hi = start
+        }
+    }
+    .None
+}
+
+fn lower_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() { out.push_byte(lower(name.byte(i))) }
+    out.into_str_lossy()
+}
+
+fn file_icon(name: str) -> str {
+    let low = lower_name(name)
+    if look_up(ICON_NAMES, low) is .Some(icon) { return icon }
+    for i in 0..low.len() {
+        if low.byte(i) == '.' && look_up(ICON_ENDS, low[i + 1..low.len()]) is .Some(icon) { return icon }
+    }
+    "file"
+}
+
+fn folder_icon(name: str, open: bool) -> str {
+    let low = lower_name(name)
+    let from: u64 = 0
+    let to = low.len()
+    while from < to && (low.byte(from) == '.' || low.byte(from) == '_' || low.byte(from) == '-') { from += 1 }
+    while to > from && low.byte(to - 1) == '_' { to -= 1 }
+    let base = look_up(ICON_FOLDERS, if from < to { low[from..to].clone() } else { low.clone() }) ?? "folder"
+    if open { "${base}-open" } else { base }
+}
+
+fn Node.icon(n: Node) -> str { if n.is_dir { folder_icon(n.name, n.open) } else { file_icon(n.name) } }
+
+/// The lines of the tree on screen: first, and one past the last.
+fn tree_rows(p: Project, h: f32) -> (u64, u64) {
+    let first = (p.tree_y / TREE_ROW_H).to_u64()
+    (first, std.num.min(p.tree.len(), first + (h / TREE_ROW_H).to_u64() + 2))
+}
+
+/// Draws and uploads icon `name` unless it is already there. A missing one is remembered as blank.
+fn App.need_icon(mut app: App, name: str) needs { Sys } {
+    if app.m.icons.contains(name) { return }
+    let side = (ICON_PT * app.m.metrics.scale_factor + 0.5).to_u64()
+    let pixels = std.buf.filled<u8>(side * side * 4, 0)
+    let made = provide { std.mem.Arena } {
+        try {
+            let into: [u8] = std.buf.slice_u8_mut(mut pixels, 0, side * side * 4)
+            Shim.icon(std.ffi.CStr.from_str(name)?, mut into, side) == 1
+        } catch { std.Malformed { .. } => false }
+    }
+    let id = if made { app.sh.upload_image(std.buf.slice_u8(pixels, 0, side * side * 4), side, side) } else { ui.ImageId.none() }
+    app.m.icons.insert(name.clone(), id)
+}
+
+/// Makes sure every icon the next frame shows is ready.
+fn App.ready_icons(mut app: App) needs { Sys } {
+    if !app.m.has_project() { return }
+    let p = app.m.active
+    let want: Vec<str> = []
+    if app.m.left_open {
+        let (first, last) = tree_rows(app.m.projects[p], areas(app.m).tree.h)
+        for i in first..last { want.push(app.m.projects[p].tree[i].icon()) }
+    }
+    for d in app.m.projects[p].docs { want.push(file_icon(d.name)) }
+    if app.m.icons.len() > ICONS_MAX {
+        for id in app.m.icons.values() { app.sh.release_image(id) }
+        app.m.icons = Map.new()
+    }
+    for name in want { app.need_icon(name) }
+}
+
+fn draw_icon(m: Model, mut v: ui.View<Msg>, name: str) {
+    let size = ui.Size { w: ICON_PT, h: ICON_PT }
+    let id = m.icons.get(name) ?? ui.ImageId.none()
+    if id.is_none() { v.spacer("icon", .Fixed { pt: ICON_PT }, .Fixed { pt: ICON_PT }) } else { v.image("icon", size, id) }
+}

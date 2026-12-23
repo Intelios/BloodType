@@ -1,5 +1,8 @@
-/// Everything around the text: the project list, tab bars and dividers.
+/// Everything around the text: the file tree, tab bars and dividers.
 namespace bloodtype
+
+/// Room for the window buttons, which reach past the project strip into the next bar.
+const LIGHTS_W: f32 = 26.0
 
 fn text_style(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face), text_trim: .Cap })
@@ -27,28 +30,19 @@ fn icon_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, label: st
     }
 }
 
-fn draw_projects(m: Model, mut v: ui.View<Msg>) {
-    let name_on = text_style(mut v, m.look.text, UI_PT, ui.FACE_MEDIUM)
-    let name_off = text_style(mut v, m.look.muted, UI_PT, ui.FACE_REGULAR)
-    let hint = text_style(mut v, m.look.faint, UI_PT - 2.0, ui.FACE_REGULAR)
-    let row_on = v.style(ui.Style { radius: 6.0, bg: .Some(m.look.selected) })
-    let row_off = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
-    v.scroll("projects", ui.Box { h: .Fixed { pt: projects_h(m) }, gap: 1.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        for i in 0..m.projects.len() {
-            let shown = i == m.active
-            v.row_ix(i, ui.Box {
-                h: .Fixed { pt: ROW_H }, align: .Center, gap: 4.0
-                pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
-                style: if shown { row_on } else { row_off }
-            }) { mut v =>
-                v.on_click(.ShowProject(i))
-                v.describe(if shown { ui.SELECTED } else { 0 }, m.projects[i].name)
-                v.text_box("name", m.projects[i].name, .Fill, .Hug, if shown { name_on } else { name_off })
-                if i < 9 { v.text("key", "⌘${i + 1}", hint) }
-                close_button(mut v, m.look, "Close project", .CloseProject(i))
-            }
-        }
+/// The open folder you are in: its depth, and the lines it covers. Its guide line is drawn brighter.
+fn current_folder(p: Project) -> (u64, u64, u64) {
+    let at: u64 = 0
+    while at < p.tree.len() && p.tree[at].path != p.selected { at += 1 }
+    if at >= p.tree.len() { return (0, 0, 0) }
+    if !p.tree[at].open {
+        let inside = p.tree[at].depth
+        if inside == 0 { return (0, 0, 0) }
+        while at > 0 && p.tree[at].depth >= inside { at -= 1 }
     }
+    let end = at + 1
+    while end < p.tree.len() && p.tree[end].depth > p.tree[at].depth { end += 1 }
+    (p.tree[at].depth, at + 1, end)
 }
 
 fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
@@ -59,27 +53,34 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let plain = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
     let picked = v.style(ui.Style { bg: .Some(m.look.selected) })
     // Only lines on screen are drawn, so a folder of thousands costs the same as a small one.
-    let first = (p.tree_y / TREE_ROW_H).to_u64()
-    let last = std.num.min(p.tree.len(), first + (a.tree.h / TREE_ROW_H).to_u64() + 2)
+    let (first, last) = tree_rows(p, a.tree.h)
+    let (lit, lit_from, lit_to) = current_folder(p)
     let offset = first.to_f32() * TREE_ROW_H - p.tree_y
-    v.col("tree", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        v.col("lines", ui.Box { pad: ui.Insets { left: 0.0, top: offset, right: 0.0, bottom: 0.0 } }) { mut v =>
-            for i in first..last {
-                let n = p.tree[i]
-                v.row_ix(i, ui.Box {
-                    h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 5.0
-                    pad: ui.Insets { left: 12.0 + n.depth.to_f32() * 13.0, top: 0.0, right: 8.0, bottom: 0.0 }
-                    style: if n.path == p.selected { picked } else { plain }
-                }) { mut v =>
-                    v.on_click(.TreeRow(i))
-                    v.describe(if n.path == p.selected { ui.SELECTED } else { 0 }, n.name)
-                    if n.is_dir {
-                        v.system_symbol("arrow", if n.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 1, .Color(m.look.faint))
-                    } else {
-                        v.spacer("arrow", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
-                    }
-                    v.text_box("name", n.name, .Fill, .Hug, if n.is_dir { folder } else { file })
+    v.list("tree", ui.Box { h: .Fill }, ui.ListAt { first, end: last, anchor: first, top: offset, sticky: .None, count: p.tree.len() }) { mut v =>
+        for i in first..last {
+            let n = p.tree[i]
+            v.row_ix(i, ui.Box {
+                h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 5.0
+                pad: ui.Insets { left: 10.0 + n.depth.to_f32() * TREE_INDENT, top: 0.0, right: 8.0, bottom: 0.0 }
+                style: if n.path == p.selected { picked } else { plain }
+            }) { mut v =>
+                // A line down from the arrow of every folder this one is inside.
+                for d in 0..n.depth {
+                    let here = d == lit && i >= lit_from && i < lit_to
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(15.5 + d.to_f32() * TREE_INDENT, 0.0, 1.0, TREE_ROW_H)
+                        fill: if here { m.look.guide_on } else { m.look.guide }
+                    })
                 }
+                v.on_click(.TreeRow(i))
+                v.describe(if n.path == p.selected { ui.SELECTED } else { 0 }, n.name)
+                if n.is_dir {
+                    v.system_symbol("arrow", if n.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 1, .Color(m.look.muted))
+                } else {
+                    v.spacer("arrow", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+                }
+                draw_icon(m, mut v, n.icon())
+                v.text_box("name", n.name, .Fill, .Hug, if n.is_dir { folder } else { file })
             }
         }
     }
@@ -87,14 +88,25 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
 
 fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
+    let title = text_style(mut v, m.look.text, UI_PT, ui.FACE_SEMIBOLD)
     v.col("left", ui.Box { w: .Fixed { pt: a.left.w }, h: .Fill, style: st }) { mut v =>
-        v.row("left_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-            icon_button(mut v, m.look, "add", "plus", "Add project", .AddProject)
+        v.row("left_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 2.0, pad: ui.Insets { left: LIGHTS_W, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+            if m.has_project() {
+                v.text_box("project", m.projects[m.active].name, .Fill, .Hug, title)
+                icon_button(mut v, m.look, "new_file", "plus", "New file", .NewFile)
+                icon_button(mut v, m.look, "close_project", "xmark", "Close project", .CloseProject(m.active))
+            }
         }
-        draw_projects(m, mut v)
-        v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+        v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
         draw_tree(m, a, mut v)
     }
+}
+
+/// A line under the tabs of whichever side the keyboard is going to.
+fn draw_focus(m: Model, mut v: ui.View<Msg>, w: f32, on: bool) {
+    let fill = if on { m.look.caret } else { m.look.border }
+    let h: f32 = if on { 2.0 } else { 1.0 }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, BAR_H - h, w, h), fill })
 }
 
 fn draw_term_tabs(m: Model, mut v: ui.View<Msg>) {
@@ -113,6 +125,7 @@ fn draw_term_tabs(m: Model, mut v: ui.View<Msg>) {
         }) { mut v =>
             v.on_click(.ShowTerm(i))
             v.describe(if shown { ui.SELECTED } else { 0 }, p.terms[i].title)
+            v.system_symbol("icon", "terminal", 15.0, 12.0, 0, .Color(if shown { m.look.text } else { m.look.muted }))
             v.text_box("title", p.terms[i].title, .Fill, .Hug, if shown { on_text } else { off_text })
             close_button(mut v, m.look, "Close terminal", .CloseTerm(i))
         }
@@ -128,10 +141,11 @@ fn hint_text(m: Model, mut v: ui.View<Msg>, text: str) {
 }
 
 fn draw_term(m: Model, a: Areas, mut v: ui.View<Msg>) {
-    let clip = v.style(ui.Style { clip_children: true })
-    let bar = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
+    let clip = v.style(ui.Style { bg: .Some(m.look.term), clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(m.look.term_bar), clip_children: true })
     v.col("term", ui.Box { w: .Fixed { pt: a.term.w }, h: .Fill, style: clip }) { mut v =>
         v.row("term_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), style: bar }) { mut v =>
+            draw_focus(m, mut v, a.term.w, m.focus == .Term)
             draw_term_tabs(m, mut v)
         }
         v.col("term_body", ui.Box { h: .Fill, style: clip }) { mut v =>
@@ -163,6 +177,7 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
     let line = v.style(ui.Style { bg: .Some(m.look.border) })
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.row("main", ui.Box.fill()) { mut v =>
+            draw_rail(m, mut v)
             if m.left_open {
                 draw_left(m, a, mut v)
                 v.spacer_styled("div_left", .Fixed { pt: 1.0 }, .Fill, line)
@@ -173,6 +188,7 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
                 draw_term(m, a, mut v)
             }
         }
+        if m.hover is .Some(i) && i < m.projects.len() { draw_tile_name(m, i, mut v) }
         if !m.notice.is_empty() { draw_notice(m, mut v) }
     }
 }

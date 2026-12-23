@@ -21,6 +21,8 @@ struct SavedDoc {
 @derive(std.Json)
 struct SavedProject {
     path: str
+    /// Missing from sessions saved before projects had colours.
+    color: Option<u64>
     terms: u64
     docs: Vec<SavedDoc>
     doc: u64
@@ -60,7 +62,7 @@ fn Model.remember(m: Model) -> Saved {
         let open: Vec<str> = []
         for n in p.tree { if n.open { open.push(n.path.clone()) } }
         projects.push(SavedProject {
-            path: p.path.clone(), terms: p.terms.len() + p.asleep, docs: move docs, doc: p.doc
+            path: p.path.clone(), color: .Some(p.color), terms: p.terms.len() + p.asleep, docs: move docs, doc: p.doc
             open: move open, selected: p.selected.clone()
         })
     }
@@ -91,6 +93,7 @@ fn recall(saved: Saved, mut m: Model) needs { std.sys.Fs } {
     for s in saved.projects {
         let p = Project.at(s.path)
         p.asleep = s.terms
+        p.color = s.color ?? m.free_color()
         p.selected = s.selected.clone()
         for d in s.docs { if d.recall() is .Some(back) { p.docs.push(move back) } }
         p.doc = std.num.min(s.doc, p.docs.len().saturating_sub(1))
