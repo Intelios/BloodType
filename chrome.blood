@@ -88,9 +88,11 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
 
 fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(m.look.bar) })
     let title = text_style(mut v, m.look.text, UI_PT, ui.FACE_SEMIBOLD)
     v.col("left", ui.Box { w: .Fixed { pt: a.left.w }, h: .Fill, style: st }) { mut v =>
-        v.row("left_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 2.0, pad: ui.Insets { left: LIGHTS_W, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.row("left_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 2.0, pad: ui.Insets { left: LIGHTS_W, top: 0.0, right: 6.0, bottom: 0.0 }, style: bar }) { mut v =>
+            bar_line(m, mut v, a.left.w)
             if m.has_project() {
                 v.text_box("project", m.projects[m.active].name, .Fill, .Hug, title)
                 icon_button(mut v, m.look, "new_file", "plus", "New file", .NewFile)
