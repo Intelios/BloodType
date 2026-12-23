@@ -17,6 +17,11 @@ struct Project {
     term: u64 = 0
     /// Terminals to start the first time this project is shown. Keeps launch light.
     asleep: u64 = 1
+    tree: Vec<Node> = []
+    /// How far the tree is scrolled, in points.
+    tree_y: f32 = 0.0
+    /// Path of the last file or folder clicked.
+    selected: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -27,6 +32,8 @@ enum Msg {
     ShowTerm(u64)
     NewTerm
     CloseTerm(u64)
+    TreeRow(u64)
+    NewFile
 }
 
 struct Model {
@@ -50,9 +57,10 @@ struct Model {
 }
 
 /// Where everything sits, in points. Drawing and hit testing both read this.
-@derive(Copy)
 struct Areas {
     left: ui.Rect
+    /// The part of `left` holding the file tree.
+    tree: ui.Rect
     editor: ui.Rect
     term: ui.Rect
     /// x of each divider, or a negative number while its side is hidden.
@@ -72,14 +80,24 @@ fn areas(m: Model) -> Areas {
     let line_t = if m.term_open { 1.0 } else { 0.0 }
     let mid = std.f32.max(0.0, m.w - left - line_l - term - line_t)
     let body = std.f32.max(0.0, m.h - BAR_H)
+    let top = BAR_H + projects_h(m) + 10.0
     Areas {
         left: ui.Rect.new(0.0, 0.0, left, m.h)
+        tree: ui.Rect.new(0.0, top, left, std.f32.max(0.0, m.h - top))
         editor: ui.Rect.new(left + line_l, BAR_H, mid, body)
         term: ui.Rect.new(left + line_l + mid + line_t, BAR_H, term, body)
         div_left: if m.left_open { left } else { -100.0 }
         div_term: if m.term_open { left + line_l + mid } else { -100.0 }
     }
 }
+
+/// Height of the project list. Long lists scroll rather than push the tree away.
+fn projects_h(m: Model) -> f32 {
+    std.f32.min(m.projects.len().to_f32() * (ROW_H + 1.0), std.f32.max(0.0, m.h * 0.45))
+}
+
+/// Keeps a scroll position between the top and the last screenful.
+fn clamp_scroll(y: f32, content: f32, view: f32) -> f32 { clamp(y, 0.0, std.f32.max(0.0, content - view)) }
 
 fn inside(r: ui.Rect, x: f32, y: f32) -> bool {
     r.w > 0.0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h

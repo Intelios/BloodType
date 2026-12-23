@@ -11,7 +11,6 @@ Package {
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "vt", source: .Blood, caps: [.Env] }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
-        Dep { name: "watch", source: .Blood, caps: [.Clock, .Env, .Fs], allow_ffi: true }
     ]
     // `http` and `tls` come with `ui.terminal` (remote terminals). BloodType never calls them.
     grants: [
@@ -19,7 +18,13 @@ Package {
         Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
         Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
         Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event", "bt_shim_*"]
+        macos: Link {
+            c_sources: ["native/mac_shim.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "CoreServices"]
+        }
+    }
 }

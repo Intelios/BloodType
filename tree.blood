@@ -1,0 +1,101 @@
+/// The file tree. Only folders you have expanded are read or kept.
+namespace bloodtype
+
+/// One visible line of the tree.
+struct Node {
+    path: str
+    name: str
+    depth: u64
+    is_dir: bool
+    open: bool = false
+}
+
+/// Never worth showing.
+fn hidden_name(name: str) -> bool { name == ".git" || name == ".DS_Store" }
+
+fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Folders first, then names without regard to case.
+fn node_order(a: Node, b: Node) -> Ordering {
+    if a.is_dir != b.is_dir { return if a.is_dir { .Less } else { .Greater } }
+    let n = std.num.min(a.name.len(), b.name.len())
+    for i in 0..n {
+        let x = lower(a.name.byte(i))
+        let y = lower(b.name.byte(i))
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    a.name.cmp(b.name)
+}
+
+/// What is directly inside `dir`, sorted. A folder that can't be read shows as empty.
+fn read_folder(dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs } {
+    let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    let out: Vec<Node> = []
+    for e in found {
+        if hidden_name(e.name) { continue }
+        let path = std.path.join(dir, e.name)
+        // A link to a folder opens like a folder.
+        let is_dir = match e.kind {
+            .Dir => true
+            .Symlink => try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+            _ => false
+        }
+        out.push(Node { path: move path, name: e.name.clone(), depth, is_dir })
+    }
+    out.sort_by(node_order)
+    out
+}
+
+/// Adds the contents of `dir`, and of every folder inside it that is in `open`.
+fn grow(mut into: Vec<Node>, dir: str, depth: u64, open: Set<str>) needs { std.sys.Fs } {
+    if depth > 64 { return }
+    for node in move read_folder(dir, depth) {
+        let expand = node.is_dir && open.contains(node.path)
+        let path = node.path.clone()
+        node.open = expand
+        into.push(move node)
+        if expand { grow(mut into, path, depth + 1, open) }
+    }
+}
+
+/// Reads the visible part of the tree again, keeping the same folders expanded.
+/// Returns whether anything changed.
+fn Project.refresh_tree(mut p: Project) -> bool needs { std.sys.Fs } {
+    let open: Set<str> = Set.new()
+    for n in p.tree { if n.open { let _ = open.insert(n.path.clone()) } }
+    let next: Vec<Node> = []
+    grow(mut next, p.path, 0, open)
+    let same = next.len() == p.tree.len()
+    if same { for i in 0..next.len() { if next[i].path != p.tree[i].path || next[i].is_dir != p.tree[i].is_dir { same = false; break } } }
+    if !same { p.tree = move next }
+    !same
+}
+
+/// Expands or collapses the folder on line `i`.
+fn Project.toggle_folder(mut p: Project, i: u64) needs { std.sys.Fs } {
+    if i >= p.tree.len() || !p.tree[i].is_dir { return }
+    let depth = p.tree[i].depth
+    let end = i + 1
+    while end < p.tree.len() && p.tree[end].depth > depth { end += 1 }
+    let opening = !p.tree[i].open
+    p.tree[i].open = opening
+    let next: Vec<Node> = []
+    let path = p.tree[i].path.clone()
+    let k: u64 = 0
+    for node in move std.mem.replace(mut p.tree, []) {
+        if k <= i || k >= end { next.push(move node) }
+        if k == i && opening { for child in move read_folder(path, depth + 1) { next.push(move child) } }
+        k += 1
+    }
+    p.tree = move next
+}
+
+/// The folder a new file belongs in: the selected folder, or the one holding the selected file.
+fn Project.target_folder(p: Project) -> str {
+    for n in p.tree {
+        if n.path == p.selected {
+            return if n.is_dir { n.path.clone() } else { std.path.parent(n.path) ?? p.path.clone() }
+        }
+    }
+    p.path.clone()
+}

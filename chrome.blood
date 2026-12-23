@@ -33,7 +33,7 @@ fn draw_projects(m: Model, mut v: ui.View<Msg>) {
     let hint = text_style(mut v, m.look.faint, UI_PT - 2.0, ui.FACE_REGULAR)
     let row_on = v.style(ui.Style { radius: 6.0, bg: .Some(m.look.selected) })
     let row_off = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
-    v.col("projects", ui.Box { gap: 1.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+    v.scroll("projects", ui.Box { h: .Fixed { pt: projects_h(m) }, gap: 1.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
         for i in 0..m.projects.len() {
             let shown = i == m.active
             v.row_ix(i, ui.Box {
@@ -51,6 +51,40 @@ fn draw_projects(m: Model, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
+    if !m.has_project() { return }
+    let p = m.projects[m.active]
+    let folder = text_style(mut v, m.look.text, UI_PT, ui.FACE_REGULAR)
+    let file = text_style(mut v, m.look.muted, UI_PT, ui.FACE_REGULAR)
+    let plain = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
+    let picked = v.style(ui.Style { bg: .Some(m.look.selected) })
+    // Only lines on screen are drawn, so a folder of thousands costs the same as a small one.
+    let first = (p.tree_y / TREE_ROW_H).to_u64()
+    let last = std.num.min(p.tree.len(), first + (a.tree.h / TREE_ROW_H).to_u64() + 2)
+    let offset = first.to_f32() * TREE_ROW_H - p.tree_y
+    v.col("tree", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.col("lines", ui.Box { pad: ui.Insets { left: 0.0, top: offset, right: 0.0, bottom: 0.0 } }) { mut v =>
+            for i in first..last {
+                let n = p.tree[i]
+                v.row_ix(i, ui.Box {
+                    h: .Fixed { pt: TREE_ROW_H }, align: .Center, gap: 5.0
+                    pad: ui.Insets { left: 12.0 + n.depth.to_f32() * 13.0, top: 0.0, right: 8.0, bottom: 0.0 }
+                    style: if n.path == p.selected { picked } else { plain }
+                }) { mut v =>
+                    v.on_click(.TreeRow(i))
+                    v.describe(if n.path == p.selected { ui.SELECTED } else { 0 }, n.name)
+                    if n.is_dir {
+                        v.system_symbol("arrow", if n.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 1, .Color(m.look.faint))
+                    } else {
+                        v.spacer("arrow", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
+                    }
+                    v.text_box("name", n.name, .Fill, .Hug, if n.is_dir { folder } else { file })
+                }
+            }
+        }
+    }
+}
+
 fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
     v.col("left", ui.Box { w: .Fixed { pt: a.left.w }, h: .Fill, style: st }) { mut v =>
@@ -58,6 +92,8 @@ fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
             icon_button(mut v, m.look, "add", "plus", "Add project", .AddProject)
         }
         draw_projects(m, mut v)
+        v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+        draw_tree(m, a, mut v)
     }
 }
 

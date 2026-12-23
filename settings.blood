@@ -16,6 +16,7 @@ const EDITOR_MIN: f32 = 200.0
 /// Height of the bars along the top. Also leaves room for the window buttons.
 const BAR_H: f32 = 38.0
 const ROW_H: f32 = 28.0
+const TREE_ROW_H: f32 = 24.0
 
 /// Lines kept per terminal: about 4 MB each at 100 columns once full.
 const SCROLLBACK: u64 = 5000

@@ -3,7 +3,7 @@ namespace bloodtype
 
 bundle Sys = {
     ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc,
-    std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.Log
+    std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.Log, Shim,
 }
 
 const FRAME_NS: u64 = 8_000_000
@@ -64,9 +64,43 @@ fn App.chrome_input(mut app: App, ev: ui.engine.HostEvent) {
     }
 }
 
+/// Watches the shown project for changes, and catches up on any that happened while it wasn't.
+fn App.enter_project(mut app: App) needs { Sys } {
+    if !app.m.has_project() { watch_folder(""); return }
+    watch_folder(app.m.projects[app.m.active].path)
+    app.files_changed()
+}
+
+fn App.files_changed(mut app: App) needs { Sys } {
+    if app.m.has_project() && app.m.projects[app.m.active].refresh_tree() { app.m.dirty = true }
+}
+
+fn App.tree_row(mut app: App, i: u64) needs { Sys } {
+    if !app.m.has_project() || i >= app.m.projects[app.m.active].tree.len() { return }
+    app.m.projects[app.m.active].selected = app.m.projects[app.m.active].tree[i].path.clone()
+    app.m.projects[app.m.active].toggle_folder(i)
+    app.m.dirty = true
+}
+
+/// Asks for a name and place, starting in the selected folder, and makes an empty file there.
+fn App.new_file(mut app: App) needs { Sys } {
+    if !app.m.has_project() { return }
+    let picked: Option<str> = try {
+        ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: .Some("New file"), prompt: .Some("Create")
+            directory: .Some(app.m.projects[app.m.active].target_folder()), default_name: .Some("untitled.md")
+        })?
+    } catch { err => { app.report(.Some("Can't ask where to put the file: ${err}")); .None } }
+    let .Some(path) = move picked else { return }
+    try { std.sys.write_text(path, "")? } catch { err => { app.report(.Some("Can't create ${path}: ${err}")); return } }
+    app.m.projects[app.m.active].selected = path.clone()
+    app.files_changed()
+}
+
 fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
     if i >= app.m.projects.len() { return }
     app.m.active = i
+    app.enter_project()
     app.sync_terms(mux, now)
     let _ = app.sh.set_title(app.m.projects[i].name)
 }
@@ -94,6 +128,7 @@ fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys 
     while app.m.projects[i].terms.len() > 0 { app.drop_term(mux, i, 0) }
     let _ = app.m.projects.try_remove(i)
     app.m.active = after_close(app.m.active, i, app.m.projects.len())
+    app.enter_project()
     app.sync_terms(mux, now)
 }
 
@@ -121,14 +156,22 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
             if app.m.has_project() { app.drop_term(mux, app.m.active, t) }
             app.sync_terms(mux, now)
         }
+        .TreeRow(i) => app.tree_row(i)
+        .NewFile => app.new_file()
     }
 }
 
 /// BloodType's own shortcuts. Returns false when the key belongs to whatever has focus.
 fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) -> bool needs { Sys } {
     let mods = ui.engine.mac_mods(ev.mods)
-    if mods != (ui.Mods { cmd: true }) { return false }
     let key = if ev.a >= 'A' && ev.a <= 'Z' { ev.a + 32 } else { ev.a }
+    if mods == (ui.Mods { cmd: true, opt: true }) && key == 'r' {
+        if app.m.has_project() && !app.m.projects[app.m.active].selected.is_empty() {
+            app.report(reveal(app.m.projects[app.m.active].selected))
+        }
+        return true
+    }
+    if mods != (ui.Mods { cmd: true }) { return false }
     if key >= '1' && key <= '9' {
         app.show_project(mux, (key - '1').to_u64(), now)
         return true
@@ -137,6 +180,7 @@ fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) 
         'o' => app.add_project(mux, now)
         't' => app.handle(mux, .NewTerm, now)
         'w' => if app.m.shown_term() is .Some(t) { app.handle(mux, .CloseTerm(t), now) }
+        'n' => app.new_file()
         'b' => { app.m.left_open = !app.m.left_open; app.sync_terms(mux, now) }
         'j' => { app.m.term_open = !app.m.term_open; app.sync_terms(mux, now) }
         'q' => app.open = false
@@ -178,6 +222,7 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
 fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now: u64) needs { Sys } {
     let k = ev.kind
     if k == EV_WAKE { return }
+    if k == EV_FILES { app.files_changed(); return }
     if (k == ui.engine.EV_KEY || k == ui.engine.EV_DOWN) && !app.m.notice.is_empty() {
         app.m.notice = ""
         app.m.dirty = true
@@ -206,6 +251,12 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     let a = areas(app.m)
     if k == ui.engine.EV_SCROLL {
         if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
+        else if inside(a.tree, app.x, app.y) && app.m.has_project() {
+            let p = app.m.active
+            let content = app.m.projects[p].tree.len().to_f32() * TREE_ROW_H + 12.0
+            app.m.projects[p].tree_y = clamp_scroll(app.m.projects[p].tree_y - ev.b.to_f32() / 16.0, content, a.tree.h)
+            app.m.dirty = true
+        }
         else { app.chrome_input(ev) }
         return
     }
@@ -314,6 +365,8 @@ fn App.wait_ms(app: App, now: u64) -> u64 {
 fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.buf.filled<u8>(1024, 0)
+    Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
+    app.enter_project()
     app.sync_terms(mux, std.sys.Clock.now())
     while app.open {
         let wait = app.wait_ms(std.sys.Clock.now())
@@ -382,7 +435,7 @@ fn start() -> u8 needs { Sys, HostPost, std.tasks.Tasks } {
 
 pub fn main() -> u8 {
     provide {
-        ui.WindowHost, ui.desktop.DesktopSys, pty.PtySys, HostPost, std.os.Libc,
+        ui.WindowHost, ui.desktop.DesktopSys, pty.PtySys, HostPost, Shim, std.os.Libc,
         std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.Poll.Live, std.sys.Clock.Live,
         std.Log.Null, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks
     } {

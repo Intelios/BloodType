@@ -1,0 +1,20 @@
+/// Bindings for native/mac_shim.m.
+namespace bloodtype
+
+/// Window events our own code posts, next to `EV_WAKE`.
+const EV_LOOK: u32 = 0x4003
+const EV_FILES: u32 = 0x4004
+
+extern service Shim {
+    fn is_dark() -> i32 = "bt_shim_is_dark";
+    fn start(host: u64, look_kind: u64, files_kind: u64) = "bt_shim_start";
+    fn watch(path: std.ffi.CStr) = "bt_shim_watch";
+    fn busy(fd: i32) -> i32 = "bt_shim_busy";
+}
+
+/// Tells us, through `EV_FILES`, when anything under `path` changes. An empty path stops.
+fn watch_folder(path: str) needs { Shim } {
+    provide { std.mem.Arena } {
+        try { Shim.watch(std.ffi.CStr.from_str(path)?) } catch { std.Malformed { .. } => Shim.watch(c"") }
+    }
+}

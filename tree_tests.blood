@@ -1,0 +1,57 @@
+namespace bloodtype
+
+fn names(p: Project) -> str {
+    let out = ""
+    for n in p.tree {
+        for _ in 0..n.depth { out.push("  ") }
+        out.push(n.name)
+        if n.is_dir { out.push(if n.open { "/-" } else { "/+" }) }
+        out.push("\n")
+    }
+    out
+}
+
+fn sample() -> Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p/docs/deep")?
+    std.sys.Fs.make_dir_all("/p/.git")?
+    for f in ["/p/zeta.md", "/p/Alpha.md", "/p/.env", "/p/docs/b.md", "/p/docs/a.md", "/p/docs/deep/x.txt", "/p/.git/HEAD"] {
+        std.sys.write_text(f, "x")?
+    }
+    let p = Project.at("/p")
+    let _ = p.refresh_tree()
+    p
+}
+
+test "tree shows folders first and skips .git" {
+    provide { std.sys.MemFs } { assert names(sample()?) == "docs/+\n.env\nAlpha.md\nzeta.md\n" }
+}
+
+test "folders expand, collapse and stay open through a refresh" {
+    provide { std.sys.MemFs } {
+        let p = sample()?
+        p.toggle_folder(0)
+        p.toggle_folder(1)
+        let expanded = "docs/-\n  deep/-\n    x.txt\n  a.md\n  b.md\n.env\nAlpha.md\nzeta.md\n"
+        assert names(p) == expanded
+        assert !p.refresh_tree()
+        std.sys.write_text("/p/docs/c.md", "new")?
+        assert p.refresh_tree()
+        assert names(p) == "docs/-\n  deep/-\n    x.txt\n  a.md\n  b.md\n  c.md\n.env\nAlpha.md\nzeta.md\n"
+        p.toggle_folder(0)
+        assert names(p) == "docs/+\n.env\nAlpha.md\nzeta.md\n"
+    }
+}
+
+test "new files go in the selected folder" {
+    provide { std.sys.MemFs } {
+        let p = sample()?
+        assert p.target_folder() == "/p"
+        p.toggle_folder(0)
+        p.selected = "/p/docs"
+        assert p.target_folder() == "/p/docs"
+        p.selected = "/p/docs/a.md"
+        assert p.target_folder() == "/p/docs"
+        p.selected = "/p/zeta.md"
+        assert p.target_folder() == "/p"
+    }
+}

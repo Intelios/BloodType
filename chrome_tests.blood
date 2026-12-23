@@ -1,0 +1,32 @@
+/// The real window contents, drawn and clicked without a window.
+namespace bloodtype
+
+fn stage(m: Model) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, m.w, m.h)
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    w
+}
+
+fn click(mut w: ui.Scene<Msg>, mut m: Model, x: f32, y: f32) {
+    w.input_with(mut m, .Down { x, y }, draw, on)
+    w.input_with(mut m, .Up { x, y }, draw, on)
+}
+
+test "clicking a project asks to show it" {
+    let m = test_model(["/a", "/b", "/c"])
+    let w = stage(m)
+    click(mut w, mut m, 60.0, BAR_H + (ROW_H + 1.0) * 1.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .ShowProject(1)
+}
+
+test "tree lines are clickable where they are drawn, even when scrolled" {
+    let m = test_model(["/a"])
+    for i in 0..500 { m.projects[0].tree.push(Node { path: "/a/${i}", name: "${i}", depth: 0, is_dir: false }) }
+    m.projects[0].tree_y = 100.0 * TREE_ROW_H + 7.0
+    let w = stage(m)
+    let a = areas(m)
+    click(mut w, mut m, 60.0, a.tree.y + TREE_ROW_H * 3.5 - 7.0)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .TreeRow(103)
+}
