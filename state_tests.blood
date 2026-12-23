@@ -1,0 +1,35 @@
+namespace bloodtype
+
+fn test_model(names: [str]) -> Model {
+    let m = Model { w: 1280.0, h: 800.0, look: Look.dark(), metrics: ui.terminal.CellMetrics.default_mono() }
+    for n in names { m.projects.push(Project.at(n)) }
+    m
+}
+
+test "base_name takes the last folder" {
+    assert base_name("/Users/jack/App Projects/BloodType") == "BloodType"
+    assert base_name("/Users/jack/shed/") == "shed"
+    assert base_name("/") == "/"
+}
+
+test "areas fill the window exactly" (seed: u64, mut t: std.Tape) {
+    let m = test_model(["/a"])
+    m.w = 640.0 + t.pick(2400).to_f32()
+    m.h = 400.0 + t.pick(1200).to_f32()
+    m.left_w = t.pick(3000).to_f32()
+    m.term_w = t.pick(3000).to_f32()
+    m.left_open = t.pick(2) == 1
+    m.term_open = t.pick(2) == 1
+    let a = areas(m)
+    let lines = (if m.left_open { 1.0 } else { 0.0 }) + (if m.term_open { 1.0 } else { 0.0 })
+    assert std.f32.abs(a.left.w + a.editor.w + a.term.w + lines - m.w) < 0.01
+    assert a.editor.w >= 0.0
+    assert !m.term_open || a.term.w >= TERM_MIN
+}
+
+test "closing an item keeps the same neighbour in view" {
+    assert after_close(2, 0, 3) == 1
+    assert after_close(2, 2, 2) == 1
+    assert after_close(1, 2, 2) == 1
+    assert after_close(0, 0, 0) == 0
+}

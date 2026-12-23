@@ -1,0 +1,150 @@
+/// Everything around the text: the project list, tab bars and dividers.
+namespace bloodtype
+
+fn text_style(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face), text_trim: .Cap })
+}
+
+/// A small x that only shows while the pointer is over the row it sits in.
+fn close_button(mut v: ui.View<Msg>, look: Look, label: str, msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.selected)
+        opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true
+    })
+    v.row("close", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe(0, label)
+        v.system_symbol("x", "xmark", 12.0, 9.0, 0, .Color(look.muted))
+    }
+}
+
+fn icon_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, label: str, msg: Msg) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover) })
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe(0, label)
+        v.system_symbol("icon", symbol, 16.0, 12.0, 0, .Color(look.muted))
+    }
+}
+
+fn draw_projects(m: Model, mut v: ui.View<Msg>) {
+    let name_on = text_style(mut v, m.look.text, UI_PT, ui.FACE_MEDIUM)
+    let name_off = text_style(mut v, m.look.muted, UI_PT, ui.FACE_REGULAR)
+    let hint = text_style(mut v, m.look.faint, UI_PT - 2.0, ui.FACE_REGULAR)
+    let row_on = v.style(ui.Style { radius: 6.0, bg: .Some(m.look.selected) })
+    let row_off = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
+    v.col("projects", ui.Box { gap: 1.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..m.projects.len() {
+            let shown = i == m.active
+            v.row_ix(i, ui.Box {
+                h: .Fixed { pt: ROW_H }, align: .Center, gap: 4.0
+                pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }
+                style: if shown { row_on } else { row_off }
+            }) { mut v =>
+                v.on_click(.ShowProject(i))
+                v.describe(if shown { ui.SELECTED } else { 0 }, m.projects[i].name)
+                v.text_box("name", m.projects[i].name, .Fill, .Hug, if shown { name_on } else { name_off })
+                if i < 9 { v.text("key", "⌘${i + 1}", hint) }
+                close_button(mut v, m.look, "Close project", .CloseProject(i))
+            }
+        }
+    }
+}
+
+fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
+    v.col("left", ui.Box { w: .Fixed { pt: a.left.w }, h: .Fill, style: st }) { mut v =>
+        v.row("left_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            icon_button(mut v, m.look, "add", "plus", "Add project", .AddProject)
+        }
+        draw_projects(m, mut v)
+    }
+}
+
+fn draw_term_tabs(m: Model, mut v: ui.View<Msg>) {
+    if !m.has_project() { return }
+    let p = m.projects[m.active]
+    let on_text = text_style(mut v, m.look.text, UI_PT - 1.0, ui.FACE_REGULAR)
+    let off_text = text_style(mut v, m.look.muted, UI_PT - 1.0, ui.FACE_REGULAR)
+    let on_st = v.style(ui.Style { radius: 6.0, bg: .Some(m.look.selected), clip_children: true })
+    let off_st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover), clip_children: true })
+    for i in 0..p.terms.len() {
+        let shown = i == p.term
+        v.row_ix(p.terms[i].id, ui.Box {
+            h: .Fixed { pt: 26.0 }, max_w: 190.0, align: .Center, gap: 4.0
+            pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 }
+            style: if shown { on_st } else { off_st }
+        }) { mut v =>
+            v.on_click(.ShowTerm(i))
+            v.describe(if shown { ui.SELECTED } else { 0 }, p.terms[i].title)
+            v.text_box("title", p.terms[i].title, .Fill, .Hug, if shown { on_text } else { off_text })
+            close_button(mut v, m.look, "Close terminal", .CloseTerm(i))
+        }
+    }
+    icon_button(mut v, m.look, "new_term", "plus", "New terminal", .NewTerm)
+}
+
+fn hint_text(m: Model, mut v: ui.View<Msg>, text: str) {
+    let st = v.style(ui.Style { color: .Some(m.look.faint), font: ui.Font.aligned(UI_PT, ui.FACE_REGULAR, .Center) })
+    v.col("hint", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, st)
+    }
+}
+
+fn draw_term(m: Model, a: Areas, mut v: ui.View<Msg>) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
+    v.col("term", ui.Box { w: .Fixed { pt: a.term.w }, h: .Fill, style: clip }) { mut v =>
+        v.row("term_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), style: bar }) { mut v =>
+            draw_term_tabs(m, mut v)
+        }
+        v.col("term_body", ui.Box { h: .Fill, style: clip }) { mut v =>
+            if !m.has_project() {
+                hint_text(m, mut v, "")
+            } else if m.projects[m.active].terms.is_empty() {
+                hint_text(m, mut v, "⌘T for a terminal")
+            } else {
+                let p = m.projects[m.active]
+                ui.terminal.view_pane(p.terms[p.term].pane, mut v)
+            }
+        }
+    }
+}
+
+fn draw_editor(m: Model, a: Areas, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(m.look.panel) })
+    v.col("editor", ui.Box { w: .Fixed { pt: a.editor.w }, h: .Fill }) { mut v =>
+        v.row("editor_bar", ui.Box { h: .Fixed { pt: BAR_H }, style: bar }) { mut v => v.decorative() }
+        hint_text(m, mut v, if m.has_project() { "No file open" } else { "⌘O to add a project" })
+    }
+}
+
+fn draw_notice(m: Model, mut v: ui.View<Msg>) {
+    let card = v.style(ui.Style { overlay: true, blocks_input: false, radius: 8.0, bg: .Some(m.look.selected), border_w: 1.0, border: .Some(m.look.border) })
+    let text = text_style(mut v, m.look.text, UI_PT, ui.FACE_REGULAR)
+    v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.row("card", ui.Box { w: .Hug, max_w: 700.0, pad: ui.Insets.xy(14.0, 9.0), style: card }) { mut v =>
+            v.text("text", m.notice, text)
+        }
+    }
+}
+
+fn draw(m: Model, mut v: ui.View<Msg>) {
+    let a = areas(m)
+    let root = v.style(ui.Style { bg: .Some(m.look.bg), clip_children: true })
+    let line = v.style(ui.Style { bg: .Some(m.look.border) })
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.row("main", ui.Box.fill()) { mut v =>
+            if m.left_open {
+                draw_left(m, a, mut v)
+                v.spacer_styled("div_left", .Fixed { pt: 1.0 }, .Fill, line)
+            }
+            draw_editor(m, a, mut v)
+            if m.term_open {
+                v.spacer_styled("div_term", .Fixed { pt: 1.0 }, .Fill, line)
+                draw_term(m, a, mut v)
+            }
+        }
+        if !m.notice.is_empty() { draw_notice(m, mut v) }
+    }
+}

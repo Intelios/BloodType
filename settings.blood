@@ -1,0 +1,91 @@
+/// Everything worth changing lives here. Edit, then run scripts/bundle.sh.
+namespace bloodtype
+
+const FONT_PT: f32 = 14.0
+const UI_PT: f32 = 13.0
+/// Row height as a multiple of the font's own line height.
+const LINE_SPACING: f32 = 1.15
+
+const WINDOW_W: f32 = 1360.0
+const WINDOW_H: f32 = 860.0
+const LEFT_W: f32 = 230.0
+const LEFT_MIN: f32 = 140.0
+const TERM_W: f32 = 560.0
+const TERM_MIN: f32 = 240.0
+const EDITOR_MIN: f32 = 200.0
+/// Height of the bars along the top. Also leaves room for the window buttons.
+const BAR_H: f32 = 38.0
+const ROW_H: f32 = 28.0
+
+/// Lines kept per terminal: about 4 MB each at 100 columns once full.
+const SCROLLBACK: u64 = 5000
+/// Used when macOS starts the app without a language set, as Finder does.
+const LANG: str = "en_GB.UTF-8"
+
+struct Look {
+    dark: bool
+    bg: ui.Color
+    panel: ui.Color
+    border: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    hover: ui.Color
+    selected: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// macOS Classic Dark, as installed in Zed.
+fn Look.dark() -> Look {
+    Look {
+        dark: true, bg: rgb(0x131313), panel: rgb(0x1E1D1E), border: rgb(0x3A3A3A)
+        text: rgb(0xDDDDDD), muted: rgb(0x9E9E9E), faint: rgb(0x6A6A6A)
+        hover: rgb(0x2A292A), selected: rgb(0x3A393A)
+    }
+}
+
+/// Zed's One Light.
+fn Look.light() -> Look {
+    Look {
+        dark: false, bg: rgb(0xFAFAFA), panel: rgb(0xEBEBEC), border: rgb(0xC9C9CA)
+        text: rgb(0x242529), muted: rgb(0x58585A), faint: rgb(0xA2A3A7)
+        hover: rgb(0xDFDFE0), selected: rgb(0xCACACA)
+    }
+}
+
+fn Look.of(dark: bool) -> Look { if dark { Look.dark() } else { Look.light() } }
+
+fn srgb(hex: u32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r: ((hex >> 16) & 0xFF).to_u8(), g: ((hex >> 8) & 0xFF).to_u8(), b: (hex & 0xFF).to_u8() }
+}
+
+/// Terminal colours from the same two themes. Classic Dark swaps black and white, which hides
+/// text in some programs, so those two (and their bright versions) are put back.
+fn term_theme(dark: bool) -> ui.terminal.Theme {
+    if dark {
+        ui.terminal.Theme {
+            fg: srgb(0xDDDDDD), bg: srgb(0x131313), cursor: srgb(0x72CFFE), cursor_text: srgb(0x131313)
+            selection_bg: srgb(0x72CFFE), selection_alpha: 0.24
+            match_bg: srgb(0x6E6235), active_match_bg: srgb(0xA08A3C), link_color: srgb(0x7FAEF9)
+            ansi: [
+                srgb(0x303030), srgb(0xC74028), srgb(0x62BA46), srgb(0xDED9B7)
+                srgb(0xC28B12), srgb(0xC72855), srgb(0xFDD888), srgb(0xDDDDDD)
+                srgb(0x6F6E66), srgb(0xE7988A), srgb(0xB0DCA2), srgb(0xF0EDDE)
+                srgb(0xF1C464), srgb(0xEFB0C2), srgb(0xFEF1D5), srgb(0xFFFFFF)
+            ]
+        }
+    } else {
+        ui.terminal.Theme {
+            fg: srgb(0x2A2C33), bg: srgb(0xFAFAFA), cursor: srgb(0x5C78E2), cursor_text: srgb(0xFAFAFA)
+            selection_bg: srgb(0x5C78E2), selection_alpha: 0.24
+            match_bg: srgb(0xC6CFF4), active_match_bg: srgb(0x9FB0F0), link_color: srgb(0x3882B7)
+            ansi: [
+                srgb(0x000000), srgb(0xDE3E35), srgb(0x3F953A), srgb(0xD2B67C)
+                srgb(0x2F5AF3), srgb(0x950095), srgb(0x0997B3), srgb(0xBBBBBB)
+                srgb(0x7A7B80), srgb(0xDE3E35), srgb(0x3F953A), srgb(0xD2B67C)
+                srgb(0x2F5AF3), srgb(0xA00095), srgb(0x0BBCD6), srgb(0xFFFFFF)
+            ]
+        }
+    }
+}

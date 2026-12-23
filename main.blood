@@ -1,0 +1,394 @@
+/// The window and the event loop.
+namespace bloodtype
+
+bundle Sys = {
+    ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc,
+    std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.Log
+}
+
+const FRAME_NS: u64 = 8_000_000
+/// Longest sleep with nothing to do. Any event ends it early.
+const SLEEP_MS: u64 = 60_000
+const EVENTS: u64 = 64
+const GRAB_SLOP: f32 = 4.0
+
+@derive(Copy, Eq)
+enum Grab { None, Chrome, Term, DivLeft, DivTerm }
+
+struct App {
+    m: Model
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    tracker: ui.terminal.InputTracker
+    bold: u8
+    italic: u8
+    bold_italic: u8
+    grab: Grab = .None
+    x: f32 = -1.0
+    y: f32 = -1.0
+    over_chrome: bool = false
+    cursor: ui.PointerCursor = .Default
+    ime_on: bool = false
+    last_frame: u64 = 0
+    open: bool = true
+}
+
+/// First of `names` that macOS has, bound to `slot`.
+fn bind_font(mut sh: ui.Window, slot: u8, names: [str], weight: u8) -> u8 needs { ui.WindowHost } {
+    for n in names { if sh.font(slot, n, weight) { return slot } }
+    ui.FACE_MONO
+}
+
+fn measure(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let sample = sh.measure_text("MMMMMMMMMM", FONT_PT, ui.FACE_MONO, "")
+    let cell_w = if sample > 20.0 { sample / 10.0 } else { base.cell_w }
+    let scale = match sh.window_display() { .Some(d) if d.scale > 0.0 => d.scale, _ => 2.0 }
+    match sh.font_metrics(FONT_PT, ui.FACE_MONO) {
+        .Some(f) if f.valid() => ui.terminal.CellMetrics {
+            cell_w, cell_h: f.line_h() * LINE_SPACING, ascent: f.ascent, descent: f.descent
+            pad_x: base.pad_x, pad_y: base.pad_y, scale_factor: scale
+        }
+        _ => ui.terminal.CellMetrics { cell_w, scale_factor: scale, ..base }
+    }
+}
+
+fn shifted(ev: ui.engine.HostEvent, r: ui.Rect) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { a: ev.a - (r.x * 16.0).to_i32(), b: ev.b - (r.y * 16.0).to_i32(), ..ev }
+}
+
+fn App.chrome_input(mut app: App, ev: ui.engine.HostEvent) {
+    if ui.engine.HostEvent.input(ev, app.x, app.y) is .Some(input) {
+        app.scene.input_with(mut app.m, input, draw, on)
+        app.m.dirty = true
+    }
+}
+
+fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
+    if i >= app.m.projects.len() { return }
+    app.m.active = i
+    app.sync_terms(mux, now)
+    let _ = app.sh.set_title(app.m.projects[i].name)
+}
+
+fn App.add_project(mut app: App, mux: view Mux, now: u64) needs { Sys } {
+    let picked: Option<Vec<str>> = try {
+        ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title: .Some("Add project"), prompt: .Some("Add")
+            can_choose_files: false, can_choose_directories: true, allows_multiple: true
+        })?
+    } catch { err => { app.report(.Some("Can't open the folder picker: ${err}")); .None } }
+    let .Some(paths) = move picked else { return }
+    let shown = app.m.active
+    for path in paths {
+        shown = match app.m.project_at(path) {
+            .Some(i) => i
+            .None => { app.m.projects.push(Project.at(path)); app.m.projects.len() - 1 }
+        }
+    }
+    app.show_project(mux, shown, now)
+}
+
+fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
+    if i >= app.m.projects.len() { return }
+    while app.m.projects[i].terms.len() > 0 { app.drop_term(mux, i, 0) }
+    let _ = app.m.projects.try_remove(i)
+    app.m.active = after_close(app.m.active, i, app.m.projects.len())
+    app.sync_terms(mux, now)
+}
+
+fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
+    match msg {
+        .ShowProject(i) => app.show_project(mux, i, now)
+        .AddProject => app.add_project(mux, now)
+        .CloseProject(i) => app.close_project(mux, i, now)
+        .ShowTerm(t) => {
+            if app.m.has_project() && t < app.m.projects[app.m.active].terms.len() {
+                app.m.projects[app.m.active].term = t
+                app.m.focus = .Term
+                app.sync_terms(mux, now)
+            }
+        }
+        .NewTerm => {
+            if app.m.has_project() {
+                app.start_term(mux, app.m.active)
+                app.m.term_open = true
+                app.m.focus = .Term
+                app.sync_terms(mux, now)
+            }
+        }
+        .CloseTerm(t) => {
+            if app.m.has_project() { app.drop_term(mux, app.m.active, t) }
+            app.sync_terms(mux, now)
+        }
+    }
+}
+
+/// BloodType's own shortcuts. Returns false when the key belongs to whatever has focus.
+fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) -> bool needs { Sys } {
+    let mods = ui.engine.mac_mods(ev.mods)
+    if mods != (ui.Mods { cmd: true }) { return false }
+    let key = if ev.a >= 'A' && ev.a <= 'Z' { ev.a + 32 } else { ev.a }
+    if key >= '1' && key <= '9' {
+        app.show_project(mux, (key - '1').to_u64(), now)
+        return true
+    }
+    match key {
+        'o' => app.add_project(mux, now)
+        't' => app.handle(mux, .NewTerm, now)
+        'w' => if app.m.shown_term() is .Some(t) { app.handle(mux, .CloseTerm(t), now) }
+        'b' => { app.m.left_open = !app.m.left_open; app.sync_terms(mux, now) }
+        'j' => { app.m.term_open = !app.m.term_open; app.sync_terms(mux, now) }
+        'q' => app.open = false
+        _ => return false
+    }
+    true
+}
+
+fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) needs { Sys } {
+    let a = areas(app.m)
+    app.x = ev.a.to_f32() / 16.0
+    app.y = ev.b.to_f32() / 16.0
+    let in_term = inside(a.term, app.x, app.y)
+    if ev.kind == ui.engine.EV_DOWN {
+        app.grab = if std.f32.abs(app.x - a.div_left) <= GRAB_SLOP { .DivLeft }
+            else if std.f32.abs(app.x - a.div_term) <= GRAB_SLOP { .DivTerm }
+            else if in_term { .Term }
+            else { .Chrome }
+        if app.grab == .Term && app.m.focus != .Term {
+            app.m.focus = .Term
+            app.sync_terms(mux, now)
+        }
+    }
+    match app.grab {
+        .DivLeft => { app.m.left_w = clamp(app.x, LEFT_MIN, app.m.w); app.sync_terms(mux, now) }
+        .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.sync_terms(mux, now) }
+        .Term => app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now)
+        .Chrome => app.chrome_input(ev)
+        .None => {
+            if in_term { app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now) }
+            // One extra event on the way out clears the hover highlight.
+            if !in_term || app.over_chrome { app.chrome_input(ev) }
+            app.over_chrome = !in_term
+        }
+    }
+    if ev.kind == ui.engine.EV_UP { app.grab = .None }
+}
+
+fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now: u64) needs { Sys } {
+    let k = ev.kind
+    if k == EV_WAKE { return }
+    if (k == ui.engine.EV_KEY || k == ui.engine.EV_DOWN) && !app.m.notice.is_empty() {
+        app.m.notice = ""
+        app.m.dirty = true
+    }
+    if k == ui.engine.EV_QUIT { app.open = false; return }
+    if k == ui.engine.EV_RESIZE {
+        let w = ev.a.to_f32() / 16.0
+        let h = ev.b.to_f32() / 16.0
+        if w > 0.0 && h > 0.0 {
+            app.m.w = w
+            app.m.h = h
+            app.chrome_input(ev)
+            app.sync_terms(mux, now)
+        }
+        return
+    }
+    if k == ui.engine.EV_FOCUS || k == ui.engine.EV_BLUR {
+        app.m.win_focused = k == ui.engine.EV_FOCUS
+        app.grab = .None
+        app.tracker = ui.terminal.InputTracker.new()
+        if k == ui.engine.EV_BLUR { app.chrome_input(ev) }
+        app.sync_terms(mux, now)
+        return
+    }
+    if k == ui.engine.EV_MOVE || k == ui.engine.EV_DOWN || k == ui.engine.EV_UP { app.pointer(mux, ev, now); return }
+    let a = areas(app.m)
+    if k == ui.engine.EV_SCROLL {
+        if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
+        else { app.chrome_input(ev) }
+        return
+    }
+    if k == ui.engine.EV_KEY && app.shortcut(mux, ev, now) { return }
+    if app.m.focus == .Term { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, ime, now) }
+}
+
+/// Text the input method is composing or has just finished.
+fn App.ime_text(app: App, kind: u32, mut scratch: buf<u8>) -> str needs { ui.WindowHost } {
+    if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return "" }
+    let n = {
+        let into: [u8] = std.buf.slice_u8_mut(mut scratch, 0, 1024)
+        if kind == ui.engine.EV_PREEDIT { app.sh.ime_preedit(mut into) } else { app.sh.ime_commit(mut into) }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(scratch.get(i)) }
+    out.into_str_lossy()
+}
+
+/// Pointer shape, and where macOS should put accent and input-method popups.
+fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
+    let a = areas(app.m)
+    let near = std.f32.abs(app.x - a.div_left) <= GRAB_SLOP || std.f32.abs(app.x - a.div_term) <= GRAB_SLOP
+    let shown = app.m.shown_term()
+    let link = match shown {
+        .Some(t) => inside(a.term, app.x, app.y) && app.m.projects[app.m.active].terms[t].pane.hover is .Some(_)
+        .None => false
+    }
+    let want: ui.PointerCursor = if app.grab == .DivLeft || app.grab == .DivTerm || (app.grab == .None && near) { .ResizeEW }
+        else if link { .Pointer }
+        else if inside(a.term, app.x, app.y) { .Text }
+        else { .Default }
+    if want != app.cursor {
+        app.cursor = want
+        let _ = app.sh.set_cursor(want)
+    }
+    let at: Option<ui.Rect> = match shown {
+        .Some(t) if app.m.focus == .Term && app.m.win_focused => match app.m.projects[app.m.active].terms[t].pane.snap.cursor {
+            .Visible { row, col, .. } => {
+                let c = app.m.metrics
+                .Some(ui.Rect.new(a.term.x + c.pad_x + col.to_f32() * c.cell_w, a.term.y + c.pad_y + row.to_f32() * c.cell_h, c.cell_w, c.cell_h))
+            }
+            _ => .None
+        }
+        _ => .None
+    }
+    match at {
+        .Some(r) => app.ime_on = app.sh.set_ime_cursor(ui.ImeCursor.at(r, 0, 0))
+        .None => if app.ime_on { app.ime_on = false; let _ = app.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    }
+}
+
+/// Draws if anything on screen changed. Terminals that aren't shown are never drawn.
+fn App.present(mut app: App, now: u64) needs { Sys } {
+    let shown = app.m.shown_term()
+    let p = app.m.active
+    if shown is .Some(t) {
+        if now - app.last_frame < FRAME_NS && !app.m.dirty { return }
+        if app.m.projects[p].terms[t].pane.has_pending_snapshot() { app.m.projects[p].terms[t].pane.flush_snapshot() }
+        if app.m.projects[p].terms[t].pane.has_pending_media_sync() { app.m.projects[p].terms[t].pane.sync_gpu_media(mut app.sh) }
+        if app.m.projects[p].terms[t].pane.dirty { app.m.dirty = true }
+        app.m.projects[p].terms[t].pane.dirty = false
+    }
+    let retry = app.sh.has_pending_submit()
+    if !app.m.dirty && !retry { return }
+    let kind: ui.engine.FrameKind = .Idle
+    if app.m.dirty {
+        app.m.dirty = false
+        app.scene.invalidate()
+        kind = app.scene.step_host_with(app.m, mut app.sh, draw)
+    }
+    if !(kind is .Idle) || retry {
+        let _ = app.sh.present(mut app.scene, kind, app.scene.wants_frame())
+        app.last_frame = now
+        if shown is .Some(t) { app.m.projects[p].terms[t].pane.mark_presented() }
+    }
+    app.sync_cursor()
+}
+
+fn until(deadline: Option<u64>, now: u64, wait: u64) -> u64 {
+    match deadline {
+        .None => wait
+        .Some(at) => if at <= now { 0 } else { std.num.min(wait, (at - now + 999_999) / 1_000_000) }
+    }
+}
+
+/// How long the window can sleep, in milliseconds.
+fn App.wait_ms(app: App, now: u64) -> u64 {
+    if app.m.dirty || app.sh.has_pending_submit() { return 0 }
+    let wait = if app.scene.wants_frame() { 16 } else { SLEEP_MS }
+    for p in 0..app.m.projects.len() {
+        for t in 0..app.m.projects[p].terms.len() {
+            wait = until(app.m.projects[p].terms[t].pane.next_tick_deadline_ns(now), now, wait)
+        }
+    }
+    if app.m.shown_term() is .Some(t) {
+        let p = app.m.active
+        wait = until(app.m.projects[p].terms[t].pane.next_animation_deadline_ns(), now, wait)
+        if app.m.projects[p].terms[t].pane.dirty || app.m.projects[p].terms[t].pane.has_pending_snapshot() {
+            wait = until(.Some(app.last_frame + FRAME_NS), now, wait)
+        }
+    }
+    wait
+}
+
+fn App.run(mut app: App, mux: view Mux) needs { Sys } {
+    let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let scratch = std.buf.filled<u8>(1024, 0)
+    app.sync_terms(mux, std.sys.Clock.now())
+    while app.open {
+        let wait = app.wait_ms(std.sys.Clock.now())
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut evs, 0, EVENTS)
+            app.sh.poll(wait, mut into)
+        }
+        let now = std.sys.Clock.now()
+        for i in 0..n {
+            let ev = evs.get(i)
+            let ime = app.ime_text(ev.kind, mut scratch)
+            app.event(mux, ev, ime, now)
+            while app.m.pending.len() > 0 {
+                let todo = std.mem.replace(mut app.m.pending, [])
+                for msg in move todo { app.handle(mux, msg, now) }
+            }
+        }
+        app.take_output(mux, now)
+        for p in 0..app.m.projects.len() {
+            for t in 0..app.m.projects[p].terms.len() {
+                let acts: Vec<ui.terminal.PaneAction> = []
+                app.m.projects[p].terms[t].pane.tick(now, mut acts)
+                app.term_actions(mux, p, t, move acts, now, false)
+            }
+        }
+        app.present(now)
+    }
+}
+
+fn open_app() -> Option<App> needs { Sys } {
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, "BloodType", .Dark,
+        ui.SurfaceMode.Standard { start_hidden: false, tabbed: true, min_w_pt: 640.0, min_h_pt: 400.0 })
+    if !sh.is_open() { return .None }
+    let scene = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
+    scene.prefer(.Instant)
+    let bold = bind_font(mut sh, ui.FACE_USER, ["SF Mono", "Menlo"], 3)
+    let italic = bind_font(mut sh, ui.FACE_USER + 1, ["SFMono-RegularItalic", "Menlo-Italic"], 0)
+    let bold_italic = bind_font(mut sh, ui.FACE_USER + 2, ["SFMono-BoldItalic", "Menlo-BoldItalic"], 0)
+    let m = Model { w: WINDOW_W, h: WINDOW_H, look: Look.dark(), metrics: measure(sh) }
+    for path in std.os.args() { if m.project_at(path) is .None { m.projects.push(Project.at(path)) } }
+    .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new(), bold, italic, bold_italic })
+}
+
+fn start() -> u8 needs { Sys, HostPost, std.tasks.Tasks } {
+    let .Some(app) = open_app() else { return 2 }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { app.scene.close(); app.sh.close(); return 3 } }
+    let waker = poller.waker(MUX_WAKER_TOKEN) catch { std.sys.IoError { .. } => { pw_close_poller(mut poller); app.scene.close(); app.sh.close(); return 3 } }
+    let shared = mux_new_shared(move poller, app.sh.host_handle())
+    let parent = std.perf.thread_id()
+    scope {
+        let worker = fork { mux_worker_main(parent, shared.share()) }
+        let mux = Mux { shared: shared.share(), waker: waker.share() }
+        app.run(mux)
+        let Mux { shared: s, waker: w } = move mux
+        mux_release_shared(move s)
+        std.sys.Waker.release(move w)
+        mux_signal_shutdown(shared, waker)
+        std.tasks.Task.join_ok(move worker)
+    }
+    mux_release_shared(move shared)
+    std.sys.Waker.release(move waker)
+    app.scene.close()
+    app.sh.close()
+    0
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost, ui.desktop.DesktopSys, pty.PtySys, HostPost, std.os.Libc,
+        std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.Log.Null, std.sys.SystemProcess, std.tasks.Tasks = std.tasks.PoolTasks
+    } {
+        provide { ui.desktop.Host.Live } {
+            std.sys.Process.ignore_sigpipe()
+            start()
+        }
+    }
+}

@@ -1,0 +1,129 @@
+/// What BloodType knows: projects, their terminals, sizes and focus. No I/O here.
+namespace bloodtype
+
+@derive(Copy, Eq, Show)
+enum Focus { Term, Editor }
+
+struct Term {
+    id: u64
+    pane: ui.terminal.PaneState
+    title: str
+}
+
+struct Project {
+    path: str
+    name: str
+    terms: Vec<Term> = []
+    term: u64 = 0
+    /// Terminals to start the first time this project is shown. Keeps launch light.
+    asleep: u64 = 1
+}
+
+@derive(Copy, Eq, Show)
+enum Msg {
+    ShowProject(u64)
+    AddProject
+    CloseProject(u64)
+    ShowTerm(u64)
+    NewTerm
+    CloseTerm(u64)
+}
+
+struct Model {
+    projects: Vec<Project> = []
+    active: u64 = 0
+    w: f32
+    h: f32
+    left_w: f32 = LEFT_W
+    term_w: f32 = TERM_W
+    left_open: bool = true
+    term_open: bool = true
+    focus: Focus = .Term
+    win_focused: bool = true
+    look: Look
+    metrics: ui.terminal.CellMetrics
+    next_id: u64 = 1
+    notice: str = ""
+    dirty: bool = true
+    /// Clicks land here and are handled outside drawing, where I/O is allowed.
+    pending: Vec<Msg> = []
+}
+
+/// Where everything sits, in points. Drawing and hit testing both read this.
+@derive(Copy)
+struct Areas {
+    left: ui.Rect
+    editor: ui.Rect
+    term: ui.Rect
+    /// x of each divider, or a negative number while its side is hidden.
+    div_left: f32
+    div_term: f32
+}
+
+fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+fn areas(m: Model) -> Areas {
+    let room = std.f32.max(0.0, m.w - EDITOR_MIN)
+    let left = if m.left_open { clamp(m.left_w, LEFT_MIN, std.f32.max(LEFT_MIN, room * 0.5)) } else { 0.0 }
+    let term = if m.term_open { clamp(m.term_w, TERM_MIN, std.f32.max(TERM_MIN, room - left)) } else { 0.0 }
+    let line_l = if m.left_open { 1.0 } else { 0.0 }
+    let line_t = if m.term_open { 1.0 } else { 0.0 }
+    let mid = std.f32.max(0.0, m.w - left - line_l - term - line_t)
+    let body = std.f32.max(0.0, m.h - BAR_H)
+    Areas {
+        left: ui.Rect.new(0.0, 0.0, left, m.h)
+        editor: ui.Rect.new(left + line_l, BAR_H, mid, body)
+        term: ui.Rect.new(left + line_l + mid + line_t, BAR_H, term, body)
+        div_left: if m.left_open { left } else { -100.0 }
+        div_term: if m.term_open { left + line_l + mid } else { -100.0 }
+    }
+}
+
+fn inside(r: ui.Rect, x: f32, y: f32) -> bool {
+    r.w > 0.0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// The last folder name of a path, or the path itself for `/`.
+fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    if start == end { path.clone() } else { path[start..end].clone() }
+}
+
+fn Project.at(path: str) -> Project {
+    Project { path: path.clone(), name: base_name(path) }
+}
+
+fn Model.has_project(m: Model) -> bool { m.active < m.projects.len() }
+
+/// The index of the project already open at `path`.
+fn Model.project_at(m: Model, path: str) -> Option<u64> {
+    for i in 0..m.projects.len() { if m.projects[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// (project, terminal) holding the terminal with this id.
+fn Model.find_term(m: Model, id: u64) -> Option<(u64, u64)> {
+    for p in 0..m.projects.len() {
+        for t in 0..m.projects[p].terms.len() {
+            if m.projects[p].terms[t].id == id { return .Some((p, t)) }
+        }
+    }
+    .None
+}
+
+/// Index to show after item `gone` leaves a list that now has `len` items.
+fn after_close(shown: u64, gone: u64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    let next = if gone < shown { shown - 1 } else { shown }
+    if next >= len { len - 1 } else { next }
+}
+
+fn on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    m.pending.push(msg)
+    move cmds
+}

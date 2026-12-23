@@ -1,0 +1,190 @@
+/// Terminals: starting shells, passing input and output, closing.
+namespace bloodtype
+
+/// The handle for talking to the shell worker from the window thread.
+struct Mux {
+    shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShared>>>
+    waker: std.sys.Waker
+}
+
+fn Mux.send(mux: view Mux, move cmd: MuxCmd) { mux_push_cmd(mux.shared, mux.waker, move cmd) }
+
+/// A tab title without control characters, short enough to draw.
+fn clean_title(raw: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in raw.chars() {
+        if c < 32 || c == 127 { continue }
+        if n == 80 { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    let t = out.trim()
+    if t.is_empty() { "zsh" } else { t }
+}
+
+fn App.start_term(mut app: App, mux: view Mux, p: u64) needs { Sys } {
+    let a = areas(app.m)
+    let size = app.m.metrics.grid_for(std.f32.max(a.term.w, TERM_MIN), a.term.h)
+    let dir = app.m.projects[p].path.clone()
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh"
+    let lang = std.sys.Env.var_non_empty("LANG") ?? LANG
+    let spawned: Option<ui.terminal.LocalSession> = try {
+        .Some(ui.terminal.LocalSession.spawn_with_env(shell, ["-l", "-i"], dir, size,
+            [("LANG", lang), ("TERM_PROGRAM", "BloodType")])?)
+    } catch { std.sys.IoError { .. } => .None }
+    app.m.dirty = true
+    let .Some(local) = move spawned else {
+        app.report(.Some("Can't start a shell in ${dir}"))
+        return
+    }
+    app.m.notice = ""
+    let dark = app.m.look.dark
+    let kind: ui.terminal.ThemeKind = if dark { .Dark } else { .Light }
+    let pane = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, kind, SCROLLBACK, .MacOs)
+    pane.set_metrics(app.m.metrics, FONT_PT)
+    pane.set_custom_theme(term_theme(dark), kind)
+    pane.bold_face = app.bold
+    pane.italic_face = app.italic
+    pane.bold_italic_face = app.bold_italic
+    pane.color_emoji_icons = app.sh.has_cap(ui.CAP_ICONS)
+    pane.focused = false
+    let id = app.m.next_id
+    app.m.next_id += 1
+    mux.send(.Add { mux_id: id, local: move local })
+    app.m.projects[p].terms.push(Term { id, pane: move pane, title: "zsh" })
+    app.m.projects[p].term = app.m.projects[p].terms.len() - 1
+}
+
+fn App.drop_term(mut app: App, mux: view Mux, p: u64, t: u64) needs { Sys } {
+    if app.m.projects[p].terms.try_remove(t) is .Some(gone) {
+        gone.pane.release_gpu_media(mut app.sh)
+        mux.send(.Remove { mux_id: gone.id })
+        app.m.projects[p].term = after_close(app.m.projects[p].term, t, app.m.projects[p].terms.len())
+        app.m.dirty = true
+    }
+}
+
+/// Makes the shown terminal fit its space and hold the keyboard, and starts any that are asleep.
+fn App.sync_terms(mut app: App, mux: view Mux, now: u64) needs { Sys } {
+    app.m.dirty = true
+    if app.m.has_project() {
+        let p = app.m.active
+        while app.m.projects[p].asleep > 0 {
+            app.m.projects[p].asleep -= 1
+            app.start_term(mux, p)
+        }
+    }
+    let a = areas(app.m)
+    for p in 0..app.m.projects.len() {
+        for t in 0..app.m.projects[p].terms.len() {
+            let shown = p == app.m.active && t == app.m.projects[p].term && app.m.term_open
+            let want = shown && app.m.win_focused && app.m.focus == .Term
+            let acts: Vec<ui.terminal.PaneAction> = []
+            if shown {
+                app.m.projects[p].terms[t].pane.handle_input(.Resize { width_pt: a.term.w, height_pt: a.term.h }, now, mut acts)
+            }
+            if app.m.projects[p].terms[t].pane.focused != want {
+                app.m.projects[p].terms[t].pane.handle_input(.Focus(want), now, mut acts)
+            }
+            app.term_actions(mux, p, t, move acts, now, false)
+        }
+    }
+}
+
+/// The index of the terminal on screen in the active project.
+fn Model.shown_term(m: Model) -> Option<u64> {
+    if !m.has_project() || !m.term_open || m.projects[m.active].terms.is_empty() { return .None }
+    .Some(m.projects[m.active].term)
+}
+
+fn App.term_actions(mut app: App, mux: view Mux, p: u64, t: u64, move acts: Vec<ui.terminal.PaneAction>, now: u64, by_user: bool) needs { Sys } {
+    for act in move acts {
+        let id = app.m.projects[p].terms[t].id
+        match move act {
+            .SendBytes(bytes) => if bytes.len() > 0 { mux.send(.Send { mux_id: id, bytes: move bytes }) }
+            .ResizePty { size, pixels } => mux.send(.Resize { mux_id: id, size, pixels })
+            .CopyText(text) => { let _ = app.sh.clipboard_write(text) }
+            .RequestPaste => {
+                if by_user && app.sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
+                    let more: Vec<ui.terminal.PaneAction> = []
+                    app.m.projects[p].terms[t].pane.handle_input(.Paste(clip), now, mut more)
+                    app.term_actions(mux, p, t, move more, now, false)
+                }
+            }
+            .OpenLink(target) => app.report(open_link(target))
+            .TitleChanged(raw) => {
+                app.m.projects[p].terms[t].title = clean_title(raw)
+                app.m.dirty = true
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Opens a web link in the browser, or shows a file in Finder. Returns what went wrong, if anything.
+fn open_link(target: ui.terminal.LinkTarget) -> Option<str> needs { ui.desktop.Host } {
+    match target {
+        .Url(url) => try { ui.desktop.open_url(url)?; .None } catch { err => .Some("Can't open ${url}: ${err}") }
+        .File { path, .. } => reveal(path)
+    }
+}
+
+fn reveal(path: str) -> Option<str> needs { ui.desktop.Host } {
+    try { ui.desktop.reveal_file(path)?; .None } catch { err => .Some("Can't show ${path}: ${err}") }
+}
+
+/// Shows a problem along the bottom of the window until the next key or click.
+fn App.report(mut app: App, problem: Option<str>) {
+    if problem is .Some(text) {
+        app.m.notice = text.clone()
+        app.m.dirty = true
+    }
+}
+
+/// Everything the shells produced since last time, whichever project they belong to.
+fn App.take_output(mut app: App, mux: view Mux, now: u64) needs { Sys } {
+    for ev in move mux_drain_events(mux.shared, mux.waker) {
+        match move ev {
+            .Output { mux_id, bytes } => {
+                if app.m.find_term(mux_id) is .Some((p, t)) {
+                    let acts: Vec<ui.terminal.PaneAction> = []
+                    app.m.projects[p].terms[t].pane.feed_deferred(bytes.view_of(), now, mut acts)
+                    app.term_actions(mux, p, t, move acts, now, false)
+                }
+            }
+            .Exited { mux_id } => {
+                if app.m.find_term(mux_id) is .Some((p, t)) {
+                    app.drop_term(mux, p, t)
+                    app.sync_terms(mux, now)
+                }
+            }
+        }
+    }
+}
+
+/// Passes one window event to the terminal on screen. `x` and `y` are inside the terminal.
+fn App.term_event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, x: f32, y: f32, ime: str, now: u64) needs { Sys } {
+    let .Some(t) = app.m.shown_term() else { return }
+    let p = app.m.active
+    let acts: Vec<ui.terminal.PaneAction> = []
+    // Claude Code, opencode and others read this as "new line" rather than "send".
+    if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ENTER && ui.engine.mac_mods(ev.mods) == (ui.Mods { shift: true }) {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("\x1b\r")
+        mux.send(.Send { mux_id: app.m.projects[p].terms[t].id, bytes: move bytes })
+        return
+    }
+    if app.m.projects[p].terms[t].pane.has_pending_snapshot() { app.m.projects[p].terms[t].pane.flush_snapshot() }
+    let ctx = ui.terminal.InputContext {
+        overlay_open: !(app.m.projects[p].terms[t].pane.overlay is .None)
+        has_selection: app.m.projects[p].terms[t].pane.selection is .Some(_)
+        platform: .MacOs
+    }
+    let size = app.m.projects[p].terms[t].pane.term.size()
+    let here = ui.engine.HostEvent { t_ns: now, ..ev }
+    if ui.terminal.translate_host_event(here, app.m.metrics, size, x, y, ctx, ime, mut app.tracker) is .Some(input) {
+        app.m.projects[p].terms[t].pane.handle_input(input, now, mut acts)
+        app.term_actions(mux, p, t, move acts, now, true)
+    }
+}
