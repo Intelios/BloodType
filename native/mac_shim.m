@@ -35,10 +35,11 @@ int32_t bt_shim_is_dark(void) {
     return [best isEqualToString:NSAppearanceNameDarkAqua];
 }
 
-// Two window buffers instead of three. Each is about 4 bytes per pixel, so 16 MB full screen.
-static void use_two_buffers(CALayer *layer) {
-    if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).maximumDrawableCount = 2;
-    for (CALayer *sub in layer.sublayers) use_two_buffers(sub);
+// Two window buffers instead of three. Each is 4 bytes per pixel: 28 MB on a full 3360x2100 screen.
+// Goes through the views because their layers aren't joined up until the first frame.
+static void use_two_buffers(NSView *view) {
+    if ([view.layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)view.layer).maximumDrawableCount = 2;
+    for (NSView *sub in view.subviews) use_two_buffers(sub);
 }
 
 void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
@@ -50,7 +51,7 @@ void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
         // macOS remembers where the window was and puts it back.
         for (NSWindow *w in NSApp.windows) if (w.canBecomeMainWindow) {
             [w setFrameAutosaveName:@"main"];
-            use_two_buffers(w.contentView.layer);
+            use_two_buffers(w.contentView);
             break;
         }
     }
