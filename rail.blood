@@ -81,6 +81,7 @@ fn Model.reveal_tile(mut m: Model) {
 fn draw_rail(m: Model, mut v: ui.View<Msg>) {
     let look = m.look
     v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.rail), clip_children: true }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(RAIL_W - 1.0, 0.0, 1.0, m.h), fill: m.look.border })
         v.spacer("top", .Fill, .Fixed { pt: BAR_H })
         let count = m.projects.len()
         v.list("tiles", ui.Box { h: .Fill }, ui.ListAt { first: 0, end: count + 1, anchor: 0, top: 4.0 - m.rail_y - TILE_GAP * 0.5, sticky: .None, count: count + 1 }) { mut v =>

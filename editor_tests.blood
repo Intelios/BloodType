@@ -189,3 +189,17 @@ test "saving on the real disk keeps links as links and permissions as they were"
         assert problem == ""
     }
 }
+
+test "clicks land on the right letter beside the line numbers" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let d = doc("hello\nworld", 80)
+    assert d.digits() == 3
+    let x = d.text_x(cell.cell_w)
+    let second = EDIT_PAD_Y + cell.cell_h * 1.5
+    assert d.hit(cell, x + cell.cell_w * 2.1, EDIT_PAD_Y + 2.0) == 2
+    assert d.hit(cell, x + cell.cell_w * 2.1, second) == 8
+    // On the numbers themselves, the caret goes to the start of the line.
+    assert d.hit(cell, 4.0, second) == 6
+    assert doc("\n".repeat(998), 80).digits() == 3
+    assert doc("\n".repeat(999), 80).digits() == 4
+}

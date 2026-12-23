@@ -28,7 +28,7 @@ fn is_emoji(g: str) -> bool {
 
 /// Draws `from..to` starting in column `col`, and returns the column after it. Plain letters go
 /// out in one run; anything else is placed on its own so it can't push the rest off the grid.
-fn draw_run(m: Model, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, from: u64, to: u64, start: u64, y: f32, color: ui.Color, face: u8) -> u64 {
+fn draw_run(m: Model, left: f32, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, from: u64, to: u64, start: u64, y: f32, color: ui.Color, face: u8) -> u64 {
     let cw = m.metrics.cell_w
     let ch = m.metrics.cell_h
     let font = ui.Font.sized(FONT_PT, face)
@@ -41,14 +41,14 @@ fn draw_run(m: Model, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, from: 
         if end < to && end > at && s.byte(end) >= 128 { end -= 1 }
         if end > at {
             let _ = v.paint_text(s[at..end], ui.PaintText {
-                at: ui.Rect.new(EDIT_PAD_X + col.to_f32() * cw, y, (end - at + 2).to_f32() * cw, ch), color, font
+                at: ui.Rect.new(left + col.to_f32() * cw, y, (end - at + 2).to_f32() * cw, ch), color, font
             })
             col += end - at
             at = end
             continue
         }
         let c = cell_at(s, at, to, col)
-        let x = EDIT_PAD_X + col.to_f32() * cw
+        let x = left + col.to_f32() * cw
         if s.byte(at) >= 32 {
             let g = s[at..c.end]
             if c.width == 2 && is_emoji(g) { emoji.push(Emoji { x, y, w: cw * 2.0, text: g.clone() }) }
@@ -61,19 +61,23 @@ fn draw_run(m: Model, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, from: 
 }
 
 /// Colours `lo..hi` of the row `from..to`, wherever they overlap.
-fn mark(m: Model, mut v: ui.View<Msg>, s: str, from: u64, to: u64, lo: u64, hi: u64, y: f32, fill: ui.Color, tail: f32) {
+fn mark(m: Model, left: f32, mut v: ui.View<Msg>, s: str, from: u64, to: u64, lo: u64, hi: u64, y: f32, fill: ui.Color, tail: f32) {
     let a = std.num.max(from, lo)
     let b = std.num.min(to, hi)
     if a > b || (a == b && tail == 0.0) { return }
     let x = cells(s, from, a).to_f32() * m.metrics.cell_w
     let w = cells(s, from, b).to_f32() * m.metrics.cell_w - x + tail
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(EDIT_PAD_X + x, y, w, m.metrics.cell_h), fill })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + x, y, w, m.metrics.cell_h), fill })
 }
 
 /// Paints the rows on screen, and nothing else.
 fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
     let s = d.buf.text
     let ch = m.metrics.cell_h
+    let cw = m.metrics.cell_w
+    let left = d.text_x(cw)
+    // The line the caret is on stands out only while the keyboard is here.
+    let current = if m.focus == .Editor && m.win_focused { d.buf.line_of(d.caret) } else { d.buf.lines.len() }
     let clip = v.style(ui.Style { clip_children: true })
     let (lo, hi) = d.selection()
     let query = m.find ?? ""
@@ -93,6 +97,14 @@ fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
                 spans.clear()
                 if end > from { spans.push(Span { from, to: end, ink: .Text }) }
             }
+            if line == current && lo == hi {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, areas(m).editor.w, starts.len().to_f32() * ch), fill: m.look.line })
+            }
+            let number = "${line + 1}"
+            let _ = v.paint_text(number, ui.PaintText {
+                at: ui.Rect.new((d.digits() + 1 - number.len()).to_f32() * cw, y0, (number.len() + 2).to_f32() * cw, ch)
+                color: if line == current { m.look.text } else { m.look.faint }, font: ui.Font.sized(FONT_PT, ui.FACE_MONO)
+            })
             for k in 0..starts.len() {
                 let a = starts[k]
                 let b = if k + 1 < starts.len() { starts[k + 1] } else { end }
@@ -103,20 +115,20 @@ fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
                     let at = s.floor_char_boundary(std.num.max(from, a.saturating_sub(query.len())))
                     while find_text(s[0..end], query, at) is .Some(hit) {
                         if hit >= b { break }
-                        mark(m, mut v, s, a, b, hit, hit + query.len(), y, m.look.found, 0.0)
+                        mark(m, left, mut v, s, a, b, hit, hit + query.len(), y, m.look.found, 0.0)
                         at = hit + query.len()
                     }
                 }
                 if lo != hi && lo <= b && hi > a {
                     // Show that a selected line break is part of the selection.
                     let tail = if hi > end && k + 1 == starts.len() { m.metrics.cell_w * 0.5 } else { 0.0 }
-                    mark(m, mut v, s, a, b, lo, hi, y, m.look.selection, tail)
+                    mark(m, left, mut v, s, a, b, lo, hi, y, m.look.selection, tail)
                 }
                 let col: u64 = 0
                 for p in spans {
                     if p.to <= a || p.from >= b { continue }
                     let face = if p.bold && p.italic { m.faces.bold_italic } else if p.bold { m.faces.bold } else if p.italic { m.faces.italic } else { ui.FACE_MONO }
-                    col = draw_run(m, mut v, mut emoji, s, std.num.max(p.from, a), std.num.min(p.to, b), col, y, ink_color(m.look, p.ink), face)
+                    col = draw_run(m, left, mut v, mut emoji, s, std.num.max(p.from, a), std.num.min(p.to, b), col, y, ink_color(m.look, p.ink), face)
                 }
             }
             row += starts.len()
@@ -138,10 +150,11 @@ fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
 fn caret_rect(m: Model, d: Doc) -> ui.Rect {
     let (row, col) = d.place(d.caret)
     let right = d.layout.cols.to_f32() * m.metrics.cell_w
-    ui.Rect.new(EDIT_PAD_X + std.f32.min(col.to_f32() * m.metrics.cell_w, right), EDIT_PAD_Y + row.to_f32() * m.metrics.cell_h - d.y, 2.0, m.metrics.cell_h)
+    ui.Rect.new(d.text_x(m.metrics.cell_w) + std.f32.min(col.to_f32() * m.metrics.cell_w, right), EDIT_PAD_Y + row.to_f32() * m.metrics.cell_h - d.y, 2.0, m.metrics.cell_h)
 }
 
 fn draw_caret(m: Model, d: Doc, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>) {
+    let left = d.text_x(m.metrics.cell_w)
     let r = caret_rect(m, d)
     if m.preedit.is_empty() {
         let _ = v.paint_rect(ui.PaintRect { at: r, fill: m.look.caret, radius: 1.0 })
@@ -151,8 +164,8 @@ fn draw_caret(m: Model, d: Doc, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>) {
     let w = std.text.str_width(m.preedit).to_f32() * m.metrics.cell_w
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, w, r.h), fill: m.look.selected })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y + r.h - 2.0, w, 1.0), fill: m.look.caret })
-    let col = ((r.x - EDIT_PAD_X) / m.metrics.cell_w + 0.5).to_u64()
-    let _ = draw_run(m, mut v, mut emoji, m.preedit, 0, m.preedit.len(), col, r.y, m.look.text, ui.FACE_MONO)
+    let col = ((r.x - left) / m.metrics.cell_w + 0.5).to_u64()
+    let _ = draw_run(m, left, mut v, mut emoji, m.preedit, 0, m.preedit.len(), col, r.y, m.look.text, ui.FACE_MONO)
 }
 
 fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
@@ -160,16 +173,10 @@ fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
     let p = m.projects[m.active]
     let on_text = text_style(mut v, m.look.text, UI_PT - 1.0, ui.FACE_REGULAR)
     let off_text = text_style(mut v, m.look.muted, UI_PT - 1.0, ui.FACE_REGULAR)
-    let on_st = v.style(ui.Style { radius: 6.0, bg: .Some(m.look.selected), clip_children: true })
-    let off_st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover), clip_children: true })
     for i in 0..p.docs.len() {
         let d = p.docs[i]
         let shown = i == p.doc
-        v.row_ix(i, ui.Box {
-            h: .Fixed { pt: 26.0 }, max_w: 190.0, align: .Center, gap: 6.0
-            pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 }
-            style: if shown { on_st } else { off_st }
-        }) { mut v =>
+        v.row_ix(i, tab_box(mut v, m.look, shown)) { mut v =>
             v.on_click(.ShowDoc(i))
             v.describe(if shown { ui.SELECTED } else { 0 }, d.name)
             if d.buf.dirty() { v.system_symbol("unsaved", "circle.fill", 8.0, 7.0, 0, .Color(m.look.caret)) }
@@ -177,6 +184,7 @@ fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
             v.text_box("name", d.name, .Fill, .Hug, if shown { on_text } else { off_text })
             close_button(mut v, m.look, "Close file", .CloseDoc(i))
         }
+        rule(mut v, m.look, "edge${i}")
     }
 }
 
@@ -210,7 +218,7 @@ fn draw_find(m: Model, d: Doc, query: str, mut v: ui.View<Msg>) {
     for i in 0..all.len() { if all[i] == from && d.has_selection() { nth = i + 1 } }
     v.row("find", ui.Box { h: .Fixed { pt: STRIP_H }, align: .Center, gap: 2.0, pad: ui.Insets.xy(EDIT_PAD_X, 0.0), style: st }) { mut v =>
         if !query.is_empty() { v.text("query", query, text) }
-        if m.focus == .Find { v.spacer_styled("caret", .Fixed { pt: 1.5 }, .Fixed { pt: 15.0 }, caret) }
+        if m.focus == .Find { v.col("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 15.0 }, style: caret }) { mut v => v.decorative() } }
         if query.is_empty() { v.text("hint", "Find", text) }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if !query.is_empty() {
@@ -220,11 +228,12 @@ fn draw_find(m: Model, d: Doc, query: str, mut v: ui.View<Msg>) {
 }
 
 fn draw_editor(m: Model, a: Areas, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(m.look.panel), clip_children: true })
-    let left = if m.left_open { 8.0 } else { LIGHTS_W }
+    let bar = v.style(ui.Style { bg: .Some(m.look.bar), clip_children: true })
+    let left = if m.left_open { 0.0 } else { LIGHTS_W }
     v.col("editor", ui.Box { w: .Fixed { pt: a.editor.w }, h: .Fill }) { mut v =>
-        v.row("editor_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, gap: 4.0, pad: ui.Insets { left, top: 0.0, right: 8.0, bottom: 0.0 }, style: bar }) { mut v =>
-            draw_focus(m, mut v, a.editor.w, m.focus != .Term && m.shown_doc() is .Some(_))
+        v.row("editor_bar", ui.Box { h: .Fixed { pt: BAR_H }, align: .Center, pad: ui.Insets { left, top: 0.0, right: 0.0, bottom: 0.0 }, style: bar }) { mut v =>
+            bar_line(m, mut v, a.editor.w)
+            if !m.left_open { rule(mut v, m.look, "edge") }
             draw_doc_tabs(m, mut v)
         }
         if m.shown_doc() is .Some(i) {

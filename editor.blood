@@ -1,6 +1,7 @@
 /// An open file: caret, selection, movement and editing. Drawing is in editor_view.blood.
 namespace bloodtype
 
+/// Space to the right of the text, and beside the find bar.
 const EDIT_PAD_X: f32 = 18.0
 const EDIT_PAD_Y: f32 = 10.0
 
@@ -182,11 +183,22 @@ fn Doc.select_all(mut d: Doc) {
     d.buf.sealed = true
 }
 
+/// How wide the line numbers are. Room for three digits at least, so short files don't jump about.
+fn Doc.digits(d: Doc) -> u64 {
+    let n: u64 = 3
+    let most: u64 = 1000
+    while d.buf.lines.len() >= most { n += 1; most *= 10 }
+    n
+}
+
+/// Where the text starts, to the right of the line numbers.
+fn Doc.text_x(d: Doc, cell_w: f32) -> f32 { (d.digits() + 3).to_f32() * cell_w }
+
 /// The caret position under a point measured from the top left of the text area.
 fn Doc.hit(d: Doc, cell: ui.terminal.CellMetrics, x: f32, y: f32) -> u64 {
     let row = std.f32.max(0.0, (y + d.y - EDIT_PAD_Y) / cell.cell_h).to_u64()
     if row >= d.layout.total { return d.buf.text.len() }
-    d.at_cell(row, std.f32.max(0.0, (x - EDIT_PAD_X) / cell.cell_w))
+    d.at_cell(row, std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / cell.cell_w))
 }
 
 /// Selects the word at `at`, or the whole line when `whole` is set.
@@ -285,7 +297,7 @@ fn Doc.height(d: Doc, cell_h: f32) -> f32 { d.layout.total.to_f32() * cell_h + E
 
 /// Wraps to the space there is and keeps the scroll position sensible. Runs before each frame.
 fn Doc.fit(mut d: Doc, cell: ui.terminal.CellMetrics, w: f32, h: f32) {
-    let cols = std.num.max(8, std.f32.max(0.0, (w - EDIT_PAD_X * 2.0) / cell.cell_w).to_u64())
+    let cols = std.num.max(8, std.f32.max(0.0, (w - d.text_x(cell.cell_w) - EDIT_PAD_X) / cell.cell_w).to_u64())
     if cols != d.layout.cols {
         // Keep the same line at the top while the width changes.
         let (line, first) = d.layout.line_at((d.y / cell.cell_h).to_u64())
