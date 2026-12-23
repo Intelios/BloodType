@@ -65,7 +65,7 @@ fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 fn Look.dark() -> Look {
     Look {
         dark: true, bg: rgb(0x1C1C1E), panel: rgb(0x252527), rail: rgb(0x161617), border: rgb(0x3A3A3C)
-        term: rgb(0x0A0D12), term_bar: rgb(0x121821), guide: rgb(0x3A3A3D), guide_on: rgb(0x77777C)
+        term: rgb(0x0C0C0C), term_bar: rgb(0x171717), guide: rgb(0x3A3A3D), guide_on: rgb(0x77777C)
         text: rgb(0xDDDDDD), muted: rgb(0x9E9E9E), faint: rgb(0x6A6A6A)
         hover: rgb(0x303033), selected: rgb(0x3D3D41)
         caret: rgb(0x72CFFE), selection: ui.Color.from_rgb(0x72CFFE, 0.24), found: ui.Color.from_rgb(0xFBEE5C, 0.35)
@@ -78,7 +78,7 @@ fn Look.dark() -> Look {
 fn Look.light() -> Look {
     Look {
         dark: false, bg: rgb(0xFFFFFF), panel: rgb(0xF0F0F1), rail: rgb(0xDCDCDE), border: rgb(0xC9C9CA)
-        term: rgb(0xE9EDF3), term_bar: rgb(0xD9DFE8), guide: rgb(0xD3D3D6), guide_on: rgb(0x8E8E93)
+        term: rgb(0xEDEDED), term_bar: rgb(0xDEDEDE), guide: rgb(0xD3D3D6), guide_on: rgb(0x8E8E93)
         text: rgb(0x242529), muted: rgb(0x58585A), faint: rgb(0xA2A3A7)
         hover: rgb(0xDFDFE0), selected: rgb(0xCACACA)
         caret: rgb(0x5C78E2), selection: ui.Color.from_rgb(0x5C78E2, 0.24), found: ui.Color.from_rgb(0x5C79E2, 0.4)
@@ -98,7 +98,7 @@ fn srgb(hex: u32) -> ui.terminal.Srgb {
 fn term_theme(dark: bool) -> ui.terminal.Theme {
     if dark {
         ui.terminal.Theme {
-            fg: srgb(0xDDDDDD), bg: srgb(0x0A0D12), cursor: srgb(0x72CFFE), cursor_text: srgb(0x0A0D12)
+            fg: srgb(0xDDDDDD), bg: srgb(0x0C0C0C), cursor: srgb(0x72CFFE), cursor_text: srgb(0x0C0C0C)
             selection_bg: srgb(0x72CFFE), selection_alpha: 0.24
             match_bg: srgb(0x6E6235), active_match_bg: srgb(0xA08A3C), link_color: srgb(0x7FAEF9)
             ansi: [
@@ -110,7 +110,7 @@ fn term_theme(dark: bool) -> ui.terminal.Theme {
         }
     } else {
         ui.terminal.Theme {
-            fg: srgb(0x2A2C33), bg: srgb(0xE9EDF3), cursor: srgb(0x5C78E2), cursor_text: srgb(0xE9EDF3)
+            fg: srgb(0x2A2C33), bg: srgb(0xEDEDED), cursor: srgb(0x5C78E2), cursor_text: srgb(0xEDEDED)
             selection_bg: srgb(0x5C78E2), selection_alpha: 0.24
             match_bg: srgb(0xC6CFF4), active_match_bg: srgb(0x9FB0F0), link_color: srgb(0x3882B7)
             ansi: [
