@@ -1,0 +1,58 @@
+namespace bloodtype
+
+fn round_trip(m: Model) -> Model needs { std.sys.Fs } fails { std.json.Bad } {
+    let back = test_model([])
+    recall(std.json.decode<Saved>(std.json.encode(m.remember()))?, mut back)
+    back
+}
+
+test "projects, files, folders and unsaved text come back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/docs")?
+        std.sys.write_text("/a/docs/x.md", "saved é")?
+        std.sys.write_text("/a/y.md", "why")?
+        let m = test_model(["/a", "/b"])
+        m.active = 1
+        let _ = m.projects[0].refresh_tree()
+        m.projects[0].toggle_folder(0)
+        assert m.projects[0].open_file("/a/docs/x.md", false) is .None
+        assert m.projects[0].open_file("/a/y.md", false) is .None
+        m.projects[0].docs[1].move_to(3, false)
+        m.projects[0].docs[1].type_text(" \"not\"\nsaved 👩‍👩‍👧")
+        m.projects[0].asleep = 3
+        let back = round_trip(m)?
+        assert back.active == 1
+        assert back.projects.len() == 2
+        assert names(back.projects[0]) == names(m.projects[0])
+        assert back.projects[0].asleep == 3
+        assert !back.projects[0].docs[0].buf.dirty()
+        assert back.projects[0].docs[1].buf.dirty()
+        assert back.projects[0].docs[1].buf.text == m.projects[0].docs[1].buf.text
+        assert back.projects[0].docs[1].caret == m.projects[0].docs[1].caret
+        assert !back.projects[0].docs[1].conflict
+        assert std.sys.Fs.read_text("/a/y.md")? == "why"
+    }
+}
+
+test "unsaved text asks when the file changed while the app was closed" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/y.md", "why")?
+        let m = test_model(["/"])
+        assert m.projects[0].open_file("/y.md", false) is .None
+        m.projects[0].docs[0].type_text("mine ")
+        std.sys.write_text("/y.md", "changed meanwhile")?
+        let back = round_trip(m)?
+        assert back.projects[0].docs[0].conflict
+        assert back.projects[0].docs[0].buf.text == "mine why"
+    }
+}
+
+test "a file deleted since last time is left out" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/y.md", "why")?
+        let m = test_model(["/"])
+        assert m.projects[0].open_file("/y.md", false) is .None
+        std.sys.Fs.remove("/y.md")?
+        assert round_trip(m)?.projects[0].docs.is_empty()
+    }
+}

@@ -2,6 +2,8 @@
 // so nothing here needs a thread or a timer.
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <libproc.h>
 #include <unistd.h>
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
@@ -18,9 +20,25 @@ static FSEventStreamRef g_stream;
 }
 @end
 
+// Call before opening the window. Returns 1 when macOS is in dark mode.
+//
+// Blood can't replace the letter when an accent is picked from the
+// press-and-hold popup, so hold to repeat instead. Option+E then E still types an accent.
+int32_t bt_shim_prepare(void) {
+    // Has to be stored: macOS ignores a registered default here.
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"ApplePressAndHoldEnabled"];
+    return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"];
+}
+
 int32_t bt_shim_is_dark(void) {
     NSAppearanceName best = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
     return [best isEqualToString:NSAppearanceNameDarkAqua];
+}
+
+// Two window buffers instead of three. Each is about 4 bytes per pixel, so 16 MB full screen.
+static void use_two_buffers(CALayer *layer) {
+    if ([layer isKindOfClass:CAMetalLayer.class]) ((CAMetalLayer *)layer).maximumDrawableCount = 2;
+    for (CALayer *sub in layer.sublayers) use_two_buffers(sub);
 }
 
 void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
@@ -29,6 +47,12 @@ void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
     if (!watcher) {
         watcher = [BTLookWatcher new];
         [NSApp addObserver:watcher forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+        // macOS remembers where the window was and puts it back.
+        for (NSWindow *w in NSApp.windows) if (w.canBecomeMainWindow) {
+            [w setFrameAutosaveName:@"main"];
+            use_two_buffers(w.contentView.layer);
+            break;
+        }
     }
 }
 
@@ -57,8 +81,42 @@ void bt_shim_watch(const char *path) {
     }
 }
 
-// 1 when something other than the shell itself is running in the terminal behind `fd`.
-int32_t bt_shim_busy(int32_t fd) {
-    pid_t group = tcgetpgrp(fd);
-    return group > 0 && group != getsid(group);
+// The process started most recently by this one: the shell, right after a terminal opens.
+int32_t bt_shim_newest_child(void) {
+    pid_t kids[1024];
+    int n = proc_listchildpids(getpid(), kids, sizeof kids);
+    pid_t best = 0;
+    uint64_t latest = 0;
+    for (int i = 0; i < n && i < 1024; i++) {
+        struct proc_bsdinfo p;
+        if (proc_pidinfo(kids[i], PROC_PIDTBSDINFO, 0, &p, sizeof p) != sizeof p) continue;
+        uint64_t at = p.pbi_start_tvsec * 1000000ull + p.pbi_start_tvusec;
+        if (at >= latest) { latest = at; best = kids[i]; }
+    }
+    return best;
+}
+
+// 1 when the terminal belonging to this shell is running something other than the shell.
+int32_t bt_shim_busy(int32_t shell) {
+    struct proc_bsdinfo p;
+    if (shell <= 0 || proc_pidinfo(shell, PROC_PIDTBSDINFO, 0, &p, sizeof p) != sizeof p) return 0;
+    return p.e_tpgid != 0 && p.e_tpgid != p.pbi_pgid;
+}
+
+// A question with one or two choices and Cancel. Returns 0 or 1 for the choice, 2 for Cancel.
+int32_t bt_shim_ask(const char *title, const char *info, const char *first, const char *second) {
+    @autoreleasepool {
+        NSAlert *a = [NSAlert new];
+        a.messageText = @(title);
+        a.informativeText = @(info);
+        [a addButtonWithTitle:@(first)];
+        if (second[0]) [a addButtonWithTitle:@(second)].hasDestructiveAction = YES;
+        [a addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
+        NSWindow *back = NSApp.keyWindow;
+        NSModalResponse r = [a runModal];
+        [back makeKeyWindow];
+        if (r == NSAlertFirstButtonReturn) return 0;
+        if (second[0] && r == NSAlertSecondButtonReturn) return 1;
+        return 2;
+    }
 }

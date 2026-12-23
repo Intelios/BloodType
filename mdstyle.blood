@@ -1,0 +1,233 @@
+/// Markdown colouring, one line at a time. The text itself is never changed.
+namespace bloodtype
+
+@derive(Copy, Eq, Show)
+enum Ink { Text, Title, Strong, Emphasis, Code, Link, Url, Marker, Quote }
+
+@derive(Copy, Eq, Show)
+struct Span {
+    from: u64
+    to: u64
+    ink: Ink
+    bold: bool = false
+    italic: bool = false
+}
+
+fn is_markdown(path: str) -> bool {
+    for ext in [".md", ".markdown", ".mdx", ".MD"] { if path.ends_with(ext) { return true } }
+    false
+}
+
+fn skip_spaces(s: str, from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    i
+}
+
+/// How many times the byte at `at` repeats.
+fn run_len(s: str, at: u64, to: u64) -> u64 {
+    let i = at
+    while i < to && s.byte(i) == s.byte(at) { i += 1 }
+    i - at
+}
+
+/// The code fence open after this line, given the one open before it. 0 is none; otherwise the
+/// fence's length, plus 0x8000 for `~`. A fence is closed only by one of its kind, as long or longer.
+fn next_fence(s: str, from: u64, to: u64, open: u16) -> u16 {
+    let at = skip_spaces(s, from, to)
+    if at >= to || (s.byte(at) != '`' && s.byte(at) != '~') { return open }
+    let n = run_len(s, at, to)
+    if n < 3 { return open }
+    let kind: u16 = (if s.byte(at) == '~' { 0x8000 } else { 0 }) | std.num.min(n, 0x7FFF).to_u16()
+    let rest = skip_spaces(s, at + n, to)
+    if open == 0 {
+        // "```a``` b" is inline code, not a fence.
+        if s.byte(at) == '`' && std.text.find_byte_in(s, rest, to, '`') < to { return 0 }
+        return kind
+    }
+    if rest == to && (kind & 0x8000) == (open & 0x8000) && kind >= open { 0 } else { open }
+}
+
+fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b >= 128
+}
+
+fn put(mut out: Vec<Span>, from: u64, to: u64, ink: Ink, base: Span) {
+    if to > from { out.push(Span { from, to, ink, bold: base.bold, italic: base.italic }) }
+}
+
+/// Where the `n`-long run of `mark` that closes emphasis starts, or `to`.
+fn find_close(s: str, from: u64, to: u64, mark: u8, n: u64) -> u64 {
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let ticks = run_len(s, i, to)
+            i = std.num.min(find_ticks(s, i + ticks, to, ticks) + ticks, to)
+            continue
+        }
+        if b == mark {
+            let r = run_len(s, i, to)
+            let spaced = i == from || s.byte(i - 1) == ' '
+            let inside_word = mark == '_' && i + r < to && word_byte(s.byte(i + r))
+            if r == n && !spaced && !inside_word { return i }
+            i += r
+            continue
+        }
+        i += 1
+    }
+    to
+}
+
+/// Where a run of exactly `n` backticks starts, or `to`.
+fn find_ticks(s: str, from: u64, to: u64, n: u64) -> u64 {
+    let i = from
+    while i < to {
+        if s.byte(i) != '`' { i += 1; continue }
+        let r = run_len(s, i, to)
+        if r == n { return i }
+        i += r
+    }
+    to
+}
+
+/// The `]` or `)` matching the bracket before `from`, or `to`.
+fn find_bracket(s: str, from: u64, to: u64, open: u8, close: u8) -> u64 {
+    let depth: u64 = 1
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == open { depth += 1 }
+        if b == close {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    to
+}
+
+fn starts_at(s: str, at: u64, to: u64, what: str) -> bool {
+    if at + what.len() > to { return false }
+    for i in 0..what.len() { if s.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+/// Colours `from..to` for emphasis, code and links, on top of `base`.
+fn inline_spans(s: str, from: u64, to: u64, base: Span, mut out: Vec<Span>) {
+    let plain = from
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < to && s.byte(i + 1) < 128 { i += 2; continue }
+        if b == '`' {
+            let n = run_len(s, i, to)
+            let close = find_ticks(s, i + n, to, n)
+            if close < to {
+                put(mut out, plain, i, base.ink, base)
+                put(mut out, i, close + n, .Code, base)
+                plain = close + n
+            }
+            i = if close < to { close + n } else { i + n }
+            continue
+        }
+        if b == '*' || b == '_' {
+            let n = run_len(s, i, to)
+            let opens = i + n < to && s.byte(i + n) != ' ' && !(b == '_' && i > from && word_byte(s.byte(i - 1)))
+            if n <= 3 && opens {
+                let close = find_close(s, i + n, to, b, n)
+                if close < to {
+                    put(mut out, plain, i, base.ink, base)
+                    let ink: Ink = if base.ink != .Text { base.ink } else if n == 1 { .Emphasis } else { .Strong }
+                    let inner = Span { from: 0, to: 0, ink, bold: base.bold || n >= 2, italic: base.italic || n != 2 }
+                    put(mut out, i, i + n, ink, inner)
+                    inline_spans(s, i + n, close, inner, mut out)
+                    put(mut out, close, close + n, ink, inner)
+                    plain = close + n
+                    i = plain
+                    continue
+                }
+            }
+            i += n
+            continue
+        }
+        if b == '[' {
+            let mid = find_bracket(s, i + 1, to, '[', ']')
+            if mid + 1 < to && s.byte(mid + 1) == '(' {
+                let end = find_bracket(s, mid + 2, to, '(', ')')
+                if end < to {
+                    put(mut out, plain, i, base.ink, base)
+                    put(mut out, i, mid + 1, .Link, base)
+                    put(mut out, mid + 1, end + 1, .Url, base)
+                    plain = end + 1
+                    i = plain
+                    continue
+                }
+            }
+        }
+        if b == 'h' && (starts_at(s, i, to, "http://") || starts_at(s, i, to, "https://")) {
+            let end = i
+            while end < to && s.byte(end) != ' ' && s.byte(end) != '\t' && s.byte(end) != ')' && s.byte(end) != '>' { end += 1 }
+            put(mut out, plain, i, base.ink, base)
+            put(mut out, i, end, .Url, base)
+            plain = end
+            i = end
+            continue
+        }
+        i += 1
+    }
+    put(mut out, plain, to, base.ink, base)
+}
+
+/// Length of a list bullet or number at `at`, including the space after it. 0 when there is none.
+fn bullet_len(s: str, at: u64, to: u64) -> u64 {
+    if at >= to { return 0 }
+    let i = at
+    let b = s.byte(i)
+    if b == '-' || b == '*' || b == '+' { i += 1 } else {
+        while i < to && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+        if i == at || i - at > 9 || i >= to || (s.byte(i) != '.' && s.byte(i) != ')') { return 0 }
+        i += 1
+    }
+    if i >= to || s.byte(i) != ' ' { return 0 }
+    // A task box belongs to the bullet.
+    if starts_at(s, i, to, " [ ] ") || starts_at(s, i, to, " [x] ") || starts_at(s, i, to, " [X] ") { i += 4 }
+    i + 1 - at
+}
+
+/// Whether the line is only `---`, `***` or `___`.
+fn is_rule(s: str, at: u64, to: u64) -> bool {
+    if at >= to { return false }
+    let b = s.byte(at)
+    if b != '-' && b != '*' && b != '_' { return false }
+    let n = run_len(s, at, to)
+    n >= 3 && skip_spaces(s, at + n, to) == to
+}
+
+/// Fills `out` with spans covering `from..to` exactly, in order.
+fn style_line(s: str, from: u64, to: u64, fence: u16, mut out: Vec<Span>) {
+    out.clear()
+    let plain = Span { from: 0, to: 0, ink: .Text }
+    if fence != 0 || next_fence(s, from, to, 0) != 0 { put(mut out, from, to, .Code, plain); return }
+    let at = skip_spaces(s, from, to)
+    if at < to && s.byte(at) == '#' {
+        let n = run_len(s, at, to)
+        if n <= 6 && (at + n == to || s.byte(at + n) == ' ') {
+            let title = Span { from: 0, to: 0, ink: .Title, bold: true }
+            put(mut out, from, at + n, .Title, title)
+            inline_spans(s, at + n, to, title, mut out)
+            return
+        }
+    }
+    if is_rule(s, at, to) { put(mut out, from, to, .Marker, plain); return }
+    if at < to && s.byte(at) == '>' {
+        put(mut out, from, at + 1, .Marker, plain)
+        inline_spans(s, at + 1, to, Span { from: 0, to: 0, ink: .Quote, italic: true }, mut out)
+        return
+    }
+    let n = bullet_len(s, at, to)
+    put(mut out, from, at + n, .Marker, plain)
+    inline_spans(s, at + n, to, plain, mut out)
+}

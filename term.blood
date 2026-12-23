@@ -44,15 +44,17 @@ fn App.start_term(mut app: App, mux: view Mux, p: u64) needs { Sys } {
     let pane = ui.terminal.PaneState.with_scrollback(size.rows, size.cols, kind, SCROLLBACK, .MacOs)
     pane.set_metrics(app.m.metrics, FONT_PT)
     pane.set_custom_theme(term_theme(dark), kind)
-    pane.bold_face = app.bold
-    pane.italic_face = app.italic
-    pane.bold_italic_face = app.bold_italic
+    pane.bold_face = app.m.faces.bold
+    pane.italic_face = app.m.faces.italic
+    pane.bold_italic_face = app.m.faces.bold_italic
     pane.color_emoji_icons = app.sh.has_cap(ui.CAP_ICONS)
     pane.focused = false
+    pane.cursor_blink_enabled = CURSOR_BLINK
     let id = app.m.next_id
     app.m.next_id += 1
+    let pid = Shim.newest_child()
     mux.send(.Add { mux_id: id, local: move local })
-    app.m.projects[p].terms.push(Term { id, pane: move pane, title: "zsh" })
+    app.m.projects[p].terms.push(Term { id, pane: move pane, title: "zsh", shell: pid })
     app.m.projects[p].term = app.m.projects[p].terms.len() - 1
 }
 
@@ -75,6 +77,9 @@ fn App.sync_terms(mut app: App, mux: view Mux, now: u64) needs { Sys } {
             app.start_term(mux, p)
         }
     }
+    // Never leave the keyboard with something that isn't on screen.
+    if app.m.focus != .Term && app.m.shown_doc() is .None { app.m.focus = .Term }
+    if app.m.focus == .Term && app.m.shown_term() is .None && app.m.shown_doc() is .Some(_) { app.m.focus = .Editor }
     let a = areas(app.m)
     for p in 0..app.m.projects.len() {
         for t in 0..app.m.projects[p].terms.len() {

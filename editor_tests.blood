@@ -1,0 +1,191 @@
+/// The editor without a window: movement, editing, reloading and saving.
+namespace bloodtype
+
+fn doc(text: str, cols: u64) -> Doc {
+    let d = Doc.of("/p/x.md", text, .None)
+    d.layout = Layout.of(d.buf, cols)
+    d
+}
+
+fn assert_caret(d: Doc) {
+    assert stands(d.buf, d.caret)
+    assert stands(d.buf, d.anchor)
+}
+
+test "random keys never put the caret inside a character or break the layout" {
+    for seed in 0..80 {
+        let r = std.rand.seeded(9000 + seed)
+        let start = random_text(mut r, 40)
+        let d = doc(start, 1 + r.below(12))
+        for _ in 0..60 {
+            let right = r.below(2) == 0
+            let extend = r.below(3) == 0
+            let unit: ui.CaretUnit = match r.below(3) { 0 => .Grapheme, 1 => .Word, _ => .Line }
+            match r.below(10) {
+                0 | 1 | 2 => d.press(Step { right, unit }, extend)
+                3 => d.up_down(if right { 1 } else { -1 }, extend)
+                4 => d.delete(right, unit)
+                5 => d.type_text(random_text(mut r, 2))
+                6 => d.new_line()
+                7 => d.indent(right)
+                8 => d.undo(right)
+                _ => d.adopt(random_text(mut r, 30))
+            }
+            assert_caret(d)
+            assert_lines(d.buf)
+            let fresh = Layout.of(d.buf, d.layout.cols)
+            assert d.layout.rows == fresh.rows
+            assert d.layout.fence == fresh.fence
+        }
+    }
+}
+
+test "every caret position is where a click on it lands" {
+    let checked: u64 = 0
+    for seed in 0..60 {
+        let r = std.rand.seeded(400 + seed)
+        let d = doc(random_text(mut r, 30), 3 + r.below(10))
+        let at: u64 = 0
+        while at < d.buf.text.len() {
+            let here = d.buf.snap(at)
+            let (row, col) = d.place(here)
+            assert d.at_cell(row, col.to_f32()) == here
+            checked += 1
+            at = std.text.next_grapheme(d.buf.text, here)
+        }
+    }
+    assert checked > 500
+}
+
+test "moving down through a short line comes back to the same column" {
+    let d = doc("abcdef\nab\nabcdef", 80)
+    d.move_to(5, false)
+    d.up_down(1, false)
+    assert d.caret == 9
+    d.up_down(1, false)
+    assert d.caret == 15
+}
+
+test "undo goes back a word at a time" {
+    let d = doc("", 80)
+    for c in "one two".chars() { d.type_text(std.text.from_scalar(c)) }
+    d.undo(false)
+    assert d.buf.text == "one "
+    d.undo(false)
+    assert d.buf.text == ""
+    d.undo(true)
+    d.undo(true)
+    assert d.buf.text == "one two"
+}
+
+test "tab moves selected lines in and out" {
+    let d = doc("a\n\nb\nc", 80)
+    d.anchor = 0
+    d.caret = 5
+    d.indent(false)
+    assert d.buf.text == "    a\n\n    b\nc"
+    d.indent(true)
+    assert d.buf.text == "a\n\nb\nc"
+}
+
+test "a reload keeps the caret with the words around it" {
+    let d = doc("one two three", 80)
+    d.move_to(8, false)
+    d.adopt("zero one two three")
+    assert d.caret == 13
+    d.adopt("zero one two four")
+    assert d.caret == 13
+    assert !d.buf.dirty()
+    d.undo(false)
+    assert d.buf.text == "zero one two three"
+}
+
+test "find goes round and ignores case" {
+    let d = doc("Cat dog cat", 80)
+    d.find("CAT", .Here)
+    assert d.selection() == (0, 3)
+    d.find("cat", .Next)
+    assert d.selection() == (8, 11)
+    d.find("cat", .Next)
+    assert d.selection() == (0, 3)
+    d.find("cat", .Back)
+    assert d.selection() == (8, 11)
+}
+
+test "clean files follow the disk, edited ones ask, and nothing is overwritten silently" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.md", "one")?
+        let p = Project.at("/")
+        assert p.open_file("/a.md", false) is .None
+        std.sys.write_text("/a.md", "one two")?
+        assert p.docs[0].catch_up()
+        assert p.docs[0].buf.text == "one two"
+        assert !p.docs[0].buf.dirty()
+
+        p.docs[0].move_to(0, false)
+        p.docs[0].type_text("mine ")
+        std.sys.write_text("/a.md", "agent wrote this")?
+        assert p.docs[0].save() is .None
+        assert p.docs[0].conflict
+        assert std.sys.Fs.read_text("/a.md")? == "agent wrote this"
+        assert p.docs[0].buf.text == "mine one two"
+
+        p.docs[0].keep_mine()
+        assert p.docs[0].save() is .None
+        assert std.sys.Fs.read_text("/a.md")? == "mine one two"
+        assert !p.docs[0].buf.dirty()
+    }
+}
+
+test "a deleted file keeps its text and counts as unsaved" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/a.md", "keep me")?
+        let p = Project.at("/")
+        assert p.open_file("/a.md", false) is .None
+        std.sys.Fs.remove("/a.md")?
+        assert p.docs[0].catch_up()
+        assert p.docs[0].buf.text == "keep me"
+        assert p.docs[0].buf.dirty()
+        assert p.docs[0].save() is .None
+        assert std.sys.Fs.read_text("/a.md")? == "keep me"
+    }
+}
+
+test "a file opened with one click gives way to the next, until it is edited" {
+    provide { std.sys.MemFs } {
+        for f in ["/a.md", "/b.md", "/c.md"] { std.sys.write_text(f, f)? }
+        let p = Project.at("/")
+        assert p.open_file("/a.md", true) is .None
+        assert p.open_file("/b.md", true) is .None
+        assert p.docs.len() == 1
+        p.docs[0].type_text("x")
+        assert p.open_file("/c.md", true) is .None
+        assert p.docs.len() == 2
+        assert p.doc == 1
+    }
+}
+
+fn links_survive(dir: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let real = std.path.join(dir, "AGENTS.md")
+    let link = std.path.join(dir, "CLAUDE.md")
+    write_doc(real, "one")?
+    assert std.sys.Fs.stat(real)?.mode & 0o777 == 0o644
+    std.os.symlink(real, link)?
+    write_doc(link, "two")?
+    assert std.sys.Fs.stat(link)?.kind == .Symlink
+    assert std.sys.Fs.read_text(real)? == "two"
+    assert std.sys.Fs.stat(real)?.mode & 0o777 == 0o644
+}
+
+test "saving on the real disk keeps links as links and permissions as they were" {
+    provide { std.sys.SystemFs, std.sys.FsSys, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("bloodtype")?
+        let problem = try { links_survive(dir.path())?; "" } catch {
+            std.sys.IoError { .. } => "a file operation failed"
+            std.os.Errno { .. } => "making the link failed"
+            std.Malformed { .. } => "the text came back damaged"
+        }
+        dir.close()?
+        assert problem == ""
+    }
+}

@@ -20,6 +20,8 @@ const TREE_ROW_H: f32 = 24.0
 
 /// Lines kept per terminal: about 4 MB each at 100 columns once full.
 const SCROLLBACK: u64 = 5000
+/// A blinking terminal cursor redraws the window twice a second. Solid costs nothing.
+const CURSOR_BLINK: bool = false
 /// Used when macOS starts the app without a language set, as Finder does.
 const LANG: str = "en_GB.UTF-8"
 
@@ -33,6 +35,17 @@ struct Look {
     faint: ui.Color
     hover: ui.Color
     selected: ui.Color
+    caret: ui.Color
+    selection: ui.Color
+    /// Behind text that matches the search.
+    found: ui.Color
+    title: ui.Color
+    strong: ui.Color
+    emphasis: ui.Color
+    code: ui.Color
+    link: ui.Color
+    url: ui.Color
+    marker: ui.Color
 }
 
 fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
@@ -43,6 +56,9 @@ fn Look.dark() -> Look {
         dark: true, bg: rgb(0x131313), panel: rgb(0x1E1D1E), border: rgb(0x3A3A3A)
         text: rgb(0xDDDDDD), muted: rgb(0x9E9E9E), faint: rgb(0x6A6A6A)
         hover: rgb(0x2A292A), selected: rgb(0x3A393A)
+        caret: rgb(0x72CFFE), selection: ui.Color.from_rgb(0x72CFFE, 0.24), found: ui.Color.from_rgb(0xFBEE5C, 0.35)
+        title: rgb(0xFDD888), strong: rgb(0xFFFFFF), emphasis: rgb(0xDDDDDD), code: rgb(0xE1D797)
+        link: rgb(0x5B95F8), url: rgb(0x7FAEF9), marker: rgb(0x9E9E9E)
     }
 }
 
@@ -52,6 +68,9 @@ fn Look.light() -> Look {
         dark: false, bg: rgb(0xFAFAFA), panel: rgb(0xEBEBEC), border: rgb(0xC9C9CA)
         text: rgb(0x242529), muted: rgb(0x58585A), faint: rgb(0xA2A3A7)
         hover: rgb(0xDFDFE0), selected: rgb(0xCACACA)
+        caret: rgb(0x5C78E2), selection: ui.Color.from_rgb(0x5C78E2, 0.24), found: ui.Color.from_rgb(0x5C79E2, 0.4)
+        title: rgb(0xD3604F), strong: rgb(0xAD6E25), emphasis: rgb(0x5C78E2), code: rgb(0x649F57)
+        link: rgb(0x5B79E3), url: rgb(0x3882B7), marker: rgb(0xD3604F)
     }
 }
 

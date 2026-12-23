@@ -1,0 +1,208 @@
+/// Random edits against simple, obviously right versions of the same thing.
+namespace bloodtype
+
+const BITS: [str; 18] = [
+    "a", "word ", "\n", "\r\n", "é", "e\u{301}", "👩‍👩‍👧", "🇬🇧", "漢字", "\t", "  ", "- x\n", "**b**", "`c`", "```\n", "# ", "\u{1F1EC}", "\r"
+]
+
+fn random_text(mut r: std.rand.Rng, most: u64) -> str {
+    let out = ""
+    for _ in 0..r.below(most + 1) { out.push(BITS[r.below(BITS.len())]) }
+    out
+}
+
+/// A random place where the text can be cut without splitting a UTF-8 character.
+fn random_cut(mut r: std.rand.Rng, s: str) -> u64 { s.floor_char_boundary(r.below(s.len() + 1)) }
+
+fn assert_lines(b: TextBuf) {
+    let want: Vec<u64> = [0]
+    for i in 0..b.text.len() { if b.text.byte(i) == '\n' { want.push(i + 1) } }
+    assert b.lines == want
+    for i in 0..b.lines.len() {
+        assert b.line_of(b.lines[i]) == i
+        assert b.line_of(b.line_end(i)) == i
+        assert b.line_end(i) >= b.lines[i]
+    }
+}
+
+/// Whether a caret at `at` is between characters, checked by walking from the very start.
+fn stands(b: TextBuf, at: u64) -> bool {
+    let i: u64 = 0
+    while i < at { i = std.text.next_grapheme(b.text, i) }
+    i == at
+}
+
+test "random edits keep the line index right and undo all the way back" {
+    for seed in 0..60 {
+        let r = std.rand.seeded(seed)
+        let b = TextBuf.of(random_text(mut r, 30))
+        let start = b.text.clone()
+        let layout = Layout.of(b, 7)
+        for _ in 0..40 {
+            let x = random_cut(mut r, b.text)
+            let y = random_cut(mut r, b.text)
+            let join: Join = match r.below(4) { 0 => .Never, 1 => .Typing, 2 => .Backspace, _ => .Delete }
+            let c = b.replace(std.num.min(x, y), std.num.max(x, y), random_text(mut r, 4), x, y, join)
+            layout.patch(b, c)
+            assert_lines(b)
+            let fresh = Layout.of(b, 7)
+            assert layout.rows == fresh.rows
+            assert layout.total == fresh.total
+            assert layout.fence == fresh.fence
+            assert stands(b, b.snap(random_cut(mut r, b.text)))
+        }
+        let done = b.text.clone()
+        while b.step_back() is .Some((c, _, _)) { layout.patch(b, c); assert_lines(b) }
+        assert b.text == start
+        assert layout.rows == Layout.of(b, 7).rows
+        while b.step_on() is .Some((c, _, _)) { layout.patch(b, c); assert_lines(b) }
+        assert b.text == done
+        assert layout.rows == Layout.of(b, 7).rows
+    }
+}
+
+test "typing joins into one undo step until something seals it" {
+    let b = TextBuf.of("")
+    for i in 0..3 { let _ = b.replace(i, i, "abc"[i..i + 1], i, i, .Typing) }
+    b.sealed = true
+    let _ = b.replace(3, 3, "d", 3, 3, .Typing)
+    assert b.undo.len() == 2
+    let _ = b.step_back()
+    assert b.text == "abc"
+    let _ = b.step_back()
+    assert b.text == ""
+}
+
+test "backspacing joins backwards" {
+    let b = TextBuf.of("hello")
+    b.sealed = false
+    let _ = b.replace(4, 5, "", 5, 5, .Backspace)
+    let _ = b.replace(3, 4, "", 4, 4, .Backspace)
+    assert b.text == "hel"
+    assert b.undo.len() == 1
+    let _ = b.step_back()
+    assert b.text == "hello"
+}
+
+test "a file is unsaved until undo returns to the saved text" {
+    let b = TextBuf.of("x")
+    assert !b.dirty()
+    let _ = b.replace(1, 1, "y", 1, 1, .Typing)
+    assert b.dirty()
+    b.mark_saved()
+    assert !b.dirty()
+    let _ = b.replace(2, 2, "z", 2, 2, .Typing)
+    assert b.dirty()
+    let _ = b.step_back()
+    assert !b.dirty()
+    let _ = b.step_back()
+    assert b.dirty()
+    // The saved state can no longer be reached once history branches away from it.
+    let _ = b.replace(1, 1, "q", 1, 1, .Typing)
+    assert b.dirty()
+}
+
+test "an empty file has one line and takes edits" {
+    let b = TextBuf.of("")
+    assert b.lines.len() == 1
+    assert b.snap(99) == 0
+    let _ = b.replace(0, 0, "\r\n", 0, 0, .Never)
+    assert_lines(b)
+    assert b.line_end(0) == 0
+    // Between the two halves of a Windows line break is not a place for a caret.
+    assert b.snap(1) == 0
+}
+
+fn rows_of(s: str, cols: u64) -> Vec<str> {
+    let at: Vec<u64> = []
+    wrap_line(s, 0, s.len(), cols, mut at)
+    let out: Vec<str> = []
+    for i in 0..at.len() {
+        let end = if i + 1 < at.len() { at[i + 1] } else { s.len() }
+        out.push(s[at[i]..end].clone())
+    }
+    out
+}
+
+test "wrapping breaks at spaces, then anywhere" {
+    assert rows_of("the quick brown fox", 10) == ["the quick ", "brown fox"]
+    assert rows_of("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert rows_of("go    ab", 4) == ["go    ", "ab"]
+    assert rows_of("漢字漢字", 5) == ["漢字", "漢字"]
+    assert rows_of("", 5) == [""]
+    assert rows_of("👩‍👩‍👧👩‍👩‍👧", 1) == ["👩‍👩‍👧", "👩‍👩‍👧"]
+}
+
+test "wrapped rows cover the line and never split a character" {
+    for seed in 0..200 {
+        let r = std.rand.seeded(1000 + seed)
+        let b = TextBuf.of(random_text(mut r, 40))
+        let cols = 1 + r.below(12)
+        let at: Vec<u64> = []
+        for i in 0..b.lines.len() {
+            wrap_line(b.text, b.lines[i], b.line_end(i), cols, mut at)
+            assert at[0] == b.lines[i]
+            for k in 1..at.len() {
+                assert at[k] > at[k - 1]
+                assert at[k] < b.line_end(i)
+                assert stands(b, at[k])
+            }
+        }
+    }
+}
+
+fn styled(s: str) -> str {
+    let spans: Vec<Span> = []
+    style_line(s, 0, s.len(), 0, mut spans)
+    let out = ""
+    for p in spans {
+        if !out.is_empty() { out.push("|") }
+        out.push("${p.ink}".replace("Ink.", ""))
+        if p.bold { out.push("+b") }
+        if p.italic { out.push("+i") }
+        out.push(":")
+        out.push(s[p.from..p.to])
+    }
+    out
+}
+
+test "markdown colours" {
+    assert styled("# Hi") == "Title+b:#|Title+b: Hi"
+    assert styled("#no") == "Text:#no"
+    assert styled("a **b** c") == "Text:a |Strong+b:**|Strong+b:b|Strong+b:**|Text: c"
+    assert styled("*a* snake_case_name") == "Emphasis+i:*|Emphasis+i:a|Emphasis+i:*|Text: snake_case_name"
+    assert styled("- [x] do `it`") == "Marker:- [x] |Text:do |Code:`it`"
+    assert styled("  12. x") == "Marker:  12. |Text:x"
+    assert styled("[a](b) d") == "Link:[a]|Url:(b)|Text: d"
+    assert styled("**[a](b)**") == "Strong+b:**|Link+b:[a]|Url+b:(b)|Strong+b:**"
+    assert styled("> q") == "Marker:>|Quote+i: q"
+    assert styled("---") == "Marker:---"
+    assert styled("2 * 3 * 4") == "Text:2 * 3 * 4"
+    assert styled("\\*a\\* `*`") == "Text:\\*a\\* |Code:`*`"
+    assert styled("see https://x.y/z ok") == "Text:see |Url:https://x.y/z|Text: ok"
+}
+
+test "code fences colour everything until they close" {
+    let b = TextBuf.of("a\n```sh\n# not a title\n~~~\n````\nb\n")
+    let l = Layout.of(b, 80)
+    assert l.fence == [0, 0, 3, 3, 3, 0, 0]
+}
+
+test "spans always cover the whole line in order, on character boundaries" {
+    let alphabet: [str; 14] = ["*", "**", "_", "`", "``", "[", "](", ")", "\\", "é", "a", " ", "#", "https://"]
+    for seed in 0..400 {
+        let r = std.rand.seeded(5000 + seed)
+        let s = ""
+        for _ in 0..r.below(24) { s.push(alphabet[r.below(alphabet.len())]) }
+        let spans: Vec<Span> = []
+        style_line(s, 0, s.len(), 0, mut spans)
+        let at: u64 = 0
+        for p in spans {
+            assert p.from == at
+            assert p.to > p.from
+            assert s.is_char_boundary(p.to)
+            at = p.to
+        }
+        assert at == s.len()
+    }
+}

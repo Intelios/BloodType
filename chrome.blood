@@ -147,14 +147,6 @@ fn draw_term(m: Model, a: Areas, mut v: ui.View<Msg>) {
     }
 }
 
-fn draw_editor(m: Model, a: Areas, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(m.look.panel) })
-    v.col("editor", ui.Box { w: .Fixed { pt: a.editor.w }, h: .Fill }) { mut v =>
-        v.row("editor_bar", ui.Box { h: .Fixed { pt: BAR_H }, style: bar }) { mut v => v.decorative() }
-        hint_text(m, mut v, if m.has_project() { "No file open" } else { "⌘O to add a project" })
-    }
-}
-
 fn draw_notice(m: Model, mut v: ui.View<Msg>) {
     let card = v.style(ui.Style { overlay: true, blocks_input: false, radius: 8.0, bg: .Some(m.look.selected), border_w: 1.0, border: .Some(m.look.border) })
     let text = text_style(mut v, m.look.text, UI_PT, ui.FACE_REGULAR)

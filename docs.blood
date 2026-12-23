@@ -1,0 +1,110 @@
+/// Opening, saving and keeping up with files on disk.
+namespace bloodtype
+
+/// Bigger than any text file worth editing here.
+const FILE_MAX: u64 = 32_000_000
+
+fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Some(Stamp { modified_ns: st.modified.ns, len: st.len, inode: st.inode })
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads a text file, or says why it can't be shown.
+fn read_doc(path: str) -> Result<Doc, str> needs { std.sys.Fs } {
+    let stamp = stamp_of(path)
+    if stamp is .Some(st) && st.len > FILE_MAX { return .Err("${base_name(path)} is too big to edit here") }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => return .Err("${base_name(path)} isn't a text file")
+        err => return .Err("Can't open ${base_name(path)}: ${err}")
+    }
+    if text.contains("\0") { return .Err("${base_name(path)} isn't a text file") }
+    .Ok(Doc.of(path, text, stamp))
+}
+
+/// Writes the file, following links so a link stays a link.
+fn write_doc(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path)?
+    // The atomic write below makes new files private. Making it first gives it normal permissions.
+    if !std.sys.Fs.exists(real)? { std.sys.Fs.close(std.sys.Fs.open(real, .CreateNew)?)? }
+    std.sys.write_text(real, text)?
+}
+
+/// Saves, unless the file changed on disk since it was read. Returns what went wrong, if anything.
+fn Doc.save(mut d: Doc) -> Option<str> needs { std.sys.Fs } {
+    let now = stamp_of(d.path)
+    if now is .Some(_) && now != d.stamp { d.conflict = true; return .None }
+    try { write_doc(d.path, d.buf.text)? } catch { err => return .Some("Can't save ${d.name}: ${err}") }
+    d.stamp = stamp_of(d.path)
+    d.conflict = false
+    d.preview = false
+    d.buf.mark_saved()
+    .None
+}
+
+/// Compares with the file on disk. Without unsaved edits, takes on the new text; with them,
+/// asks. Returns whether anything visible changed.
+fn Doc.catch_up(mut d: Doc) -> bool needs { std.sys.Fs } {
+    let now = stamp_of(d.path)
+    if now == d.stamp { return false }
+    let .Some(_) = now else {
+        // Deleted. Keep the text and show it as unsaved, so it isn't lost.
+        d.stamp = .None
+        d.buf.saved = .None
+        return true
+    }
+    let text = try { std.sys.Fs.read_text(d.path)? } catch {
+        // Mid-write, or not text any more. The next change tries again.
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    if text == d.buf.text || !d.buf.dirty() {
+        d.stamp = now
+        d.adopt(text)
+    } else { d.conflict = true }
+    true
+}
+
+/// Drops the unsaved edits and shows the file as it is on disk. Undo brings the edits back.
+fn Doc.reload(mut d: Doc) -> Option<str> needs { std.sys.Fs } {
+    let now = stamp_of(d.path)
+    let text = try { std.sys.Fs.read_text(d.path)? } catch {
+        std.Malformed { .. } => return .Some("${d.name} isn't a text file any more")
+        err => return .Some("Can't read ${d.name}: ${err}")
+    }
+    d.stamp = now
+    d.adopt(text)
+    .None
+}
+
+/// Keeps the edits here. The next save replaces what is on disk.
+fn Doc.keep_mine(mut d: Doc) needs { std.sys.Fs } {
+    d.stamp = stamp_of(d.path)
+    d.conflict = false
+    d.buf.saved = .None
+}
+
+/// Shows a file, opening it if needed. `preview` files give way to the next one opened.
+fn Project.open_file(mut p: Project, path: str, preview: bool) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..p.docs.len() {
+        if p.docs[i].path == path {
+            // Clicking a file that is already showing means it is wanted.
+            if !preview || p.doc == i { p.docs[i].preview = false }
+            p.doc = i
+            return .None
+        }
+    }
+    let d = match read_doc(path) { .Ok(d) => move d, .Err(why) => return .Some(why) }
+    d.preview = preview
+    for i in 0..p.docs.len() {
+        if p.docs[i].preview && !p.docs[i].buf.dirty() {
+            p.docs[i] = move d
+            p.doc = i
+            return .None
+        }
+    }
+    p.docs.push(move d)
+    p.doc = p.docs.len() - 1
+    .None
+}

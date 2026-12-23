@@ -24,7 +24,7 @@ Package {
         macos: Link {
             c_sources: ["native/mac_shim.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "CoreServices"]
+            frameworks: ["AppKit", "CoreServices", "QuartzCore"]
         }
     }
 }

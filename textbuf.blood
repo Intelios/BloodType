@@ -1,0 +1,176 @@
+/// The text of one open file: contents, line starts and undo. No drawing, no I/O.
+namespace bloodtype
+
+/// One replacement: `removed` at `at` became `added`. Keeps where the caret was before it.
+struct Edit {
+    at: u64
+    removed: str
+    added: str
+    caret: u64
+    anchor: u64
+}
+
+/// Which lines a change touched, so only those need laying out again.
+@derive(Copy, Eq, Show)
+struct Change {
+    line: u64
+    /// Lines from `line` on that were replaced, and how many stand there now.
+    gone: u64
+    came: u64
+}
+
+/// How an edit joins the one before it into a single undo step.
+@derive(Copy, Eq, Show)
+enum Join { Never, Typing, Backspace, Delete }
+
+struct TextBuf {
+    text: str = ""
+    /// Byte offset where each line starts. The first line always exists.
+    lines: Vec<u64> = [0]
+    undo: Vec<Edit> = []
+    redo: Vec<Edit> = []
+    /// Text held by `undo`, to keep it bounded.
+    undo_bytes: u64 = 0
+    /// How deep `undo` was when the file was last saved. `None`: that state is gone.
+    saved: Option<u64> = .Some(0)
+    /// The next edit starts a new undo step.
+    sealed: bool = true
+}
+
+const UNDO_BYTES: u64 = 8_000_000
+
+fn line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let from: u64 = 0
+    let n = text.len()
+    while from < n {
+        let at = std.text.find_byte_in(text, from, n, '\n')
+        if at >= n { break }
+        out.push(at + 1)
+        from = at + 1
+    }
+    out
+}
+
+fn TextBuf.of(text: str) -> TextBuf { TextBuf { text: text.clone(), lines: line_starts(text) } }
+
+fn TextBuf.dirty(b: TextBuf) -> bool { b.saved != .Some(b.undo.len()) }
+
+fn TextBuf.mark_saved(mut b: TextBuf) {
+    b.saved = .Some(b.undo.len())
+    b.sealed = true
+}
+
+/// The line holding byte `at`.
+fn TextBuf.line_of(b: TextBuf, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = b.lines.len()
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if b.lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Where line `i` ends, before its line break.
+fn TextBuf.line_end(b: TextBuf, i: u64) -> u64 {
+    if i + 1 >= b.lines.len() { return b.text.len() }
+    let end = b.lines[i + 1] - 1
+    if end > b.lines[i] && b.text.byte(end - 1) == '\r' { end - 1 } else { end }
+}
+
+/// The nearest place at or before `at` where a caret can stand.
+fn TextBuf.snap(b: TextBuf, at: u64) -> u64 {
+    let line = b.line_of(std.num.min(at, b.text.len()))
+    let end = b.line_end(line)
+    let want = std.num.min(at, end)
+    let i = b.lines[line]
+    while i < want {
+        let next = std.num.min(std.text.next_grapheme(b.text, i), end)
+        if next > want { break }
+        i = next
+    }
+    i
+}
+
+/// Swaps `from..to` for `added`, without touching undo.
+fn TextBuf.splice(mut b: TextBuf, from: u64, to: u64, added: str) -> Change {
+    let first = b.line_of(from)
+    let last = b.line_of(to)
+    let next = std.text.with_capacity(b.text.len() - (to - from) + added.len())
+    next.push(b.text[0..from])
+    next.push(added)
+    next.push(b.text[to..b.text.len()])
+    let lines: Vec<u64> = Vec.with_capacity(b.lines.len() + 1)
+    for i in 0..first + 1 { lines.push(b.lines[i]) }
+    let fresh = line_starts(added)
+    for i in 1..fresh.len() { lines.push(from + fresh[i]) }
+    for i in last + 1..b.lines.len() { lines.push(b.lines[i] - (to - from) + added.len()) }
+    b.text = move next
+    b.lines = move lines
+    Change { line: first, gone: last - first + 1, came: fresh.len() }
+}
+
+/// Replaces `from..to` and records it, so undo brings back both the text and the caret.
+fn TextBuf.replace(mut b: TextBuf, from: u64, to: u64, added: str, caret: u64, anchor: u64, join: Join) -> Change {
+    let removed = b.text[from..to].clone()
+    b.redo = []
+    if b.saved is .Some(n) && n > b.undo.len() { b.saved = .None }
+    b.undo_bytes += removed.len() + added.len()
+    let depth = b.undo.len()
+    let joined = false
+    if !b.sealed && depth > 0 {
+        let top = depth - 1
+        match join {
+            .Typing if from == to && from == b.undo[top].at + b.undo[top].added.len() => {
+                b.undo[top].added.push(added)
+                joined = true
+            }
+            .Backspace if added.is_empty() && b.undo[top].added.is_empty() && to == b.undo[top].at => {
+                b.undo[top].removed = "${removed}${b.undo[top].removed}"
+                b.undo[top].at = from
+                joined = true
+            }
+            .Delete if added.is_empty() && b.undo[top].added.is_empty() && from == b.undo[top].at => {
+                b.undo[top].removed.push(removed)
+                joined = true
+            }
+            _ => {}
+        }
+    }
+    if !joined { b.undo.push(Edit { at: from, removed: move removed, added: added.clone(), caret, anchor }) }
+    b.sealed = join == .Never
+    b.trim_undo()
+    b.splice(from, to, added)
+}
+
+/// Forgets the oldest steps once undo holds too much text.
+fn TextBuf.trim_undo(mut b: TextBuf) {
+    while b.undo_bytes > UNDO_BYTES && b.undo.len() > 1 {
+        if b.undo.try_remove(0) is .Some(old) {
+            b.undo_bytes = b.undo_bytes.saturating_sub(old.removed.len() + old.added.len())
+        }
+        b.saved = match b.saved { .Some(n) if n > 0 => .Some(n - 1), _ => .None }
+    }
+}
+
+/// Steps back. Returns what changed and where the caret and selection were.
+fn TextBuf.step_back(mut b: TextBuf) -> Option<(Change, u64, u64)> {
+    let e = b.undo.pop() catch { NotFound => return .None }
+    let change = b.splice(e.at, e.at + e.added.len(), e.removed)
+    let caret = e.caret
+    let anchor = e.anchor
+    b.redo.push(move e)
+    b.sealed = true
+    .Some((change, caret, anchor))
+}
+
+/// Steps forward again. The caret ends after the text that came back.
+fn TextBuf.step_on(mut b: TextBuf) -> Option<(Change, u64, u64)> {
+    let e = b.redo.pop() catch { NotFound => return .None }
+    let change = b.splice(e.at, e.at + e.removed.len(), e.added)
+    let caret = e.at + e.added.len()
+    b.undo.push(move e)
+    b.sealed = true
+    .Some((change, caret, caret))
+}

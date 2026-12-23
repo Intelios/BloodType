@@ -1,0 +1,119 @@
+/// Soft wrapping on a grid of equal cells, and the row counts scrolling needs.
+namespace bloodtype
+
+const TAB: u64 = 4
+
+@derive(Copy)
+struct Cell { end: u64, width: u64 }
+
+/// The character at `at` and how many cells it takes when it starts in column `col`.
+fn cell_at(s: str, at: u64, to: u64, col: u64) -> Cell {
+    if s.byte(at) == '\t' { return Cell { end: at + 1, width: TAB - col % TAB } }
+    let c = std.text.cluster_in(s, at, to)
+    Cell { end: std.num.min(c.end, to), width: std.num.max(c.width, 1) }
+}
+
+/// Cells taken by `from..to` when it starts a row.
+fn cells(s: str, from: u64, to: u64) -> u64 {
+    let col: u64 = 0
+    let at = from
+    while at < to {
+        let c = cell_at(s, at, to, col)
+        col += c.width
+        at = c.end
+    }
+    col
+}
+
+/// Fills `out` with where each row of `from..to` starts. Breaks after spaces when it can.
+/// Spaces at the end of a row hang past the edge rather than starting the next one.
+fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
+    out.clear()
+    out.push(from)
+    // A character never takes more cells than bytes, except a tab.
+    if to - from <= cols && std.text.find_byte_in(s, from, to, '\t') >= to { return }
+    let row = from
+    let brk = from
+    let at = from
+    let col: u64 = 0
+    while at < to {
+        let c = cell_at(s, at, to, col)
+        let b = s.byte(at)
+        let space = b == ' ' || b == '\t'
+        if !space && col + c.width > cols && at > row {
+            row = if brk > row { brk } else { at }
+            out.push(row)
+            col = cells(s, row, at)
+            continue
+        }
+        col += c.width
+        at = c.end
+        if space || b == '-' { brk = at }
+    }
+}
+
+/// How many rows each line takes, and which lines sit inside a code block.
+struct Layout {
+    cols: u64 = 0
+    rows: Vec<u32> = []
+    total: u64 = 0
+    /// The fence open at the start of each line, 0 for none. See `next_fence`.
+    fence: Vec<u16> = []
+}
+
+fn count_rows(b: TextBuf, line: u64, cols: u64, mut scratch: Vec<u64>) -> u32 {
+    wrap_line(b.text, b.lines[line], b.line_end(line), cols, mut scratch)
+    scratch.len().to_u32()
+}
+
+fn Layout.read_fences(mut l: Layout, b: TextBuf) {
+    l.fence.clear()
+    let open: u16 = 0
+    for i in 0..b.lines.len() {
+        l.fence.push(open)
+        open = next_fence(b.text, b.lines[i], b.line_end(i), open)
+    }
+}
+
+fn Layout.of(b: TextBuf, cols: u64) -> Layout {
+    let l = Layout { cols }
+    let scratch: Vec<u64> = []
+    for i in 0..b.lines.len() {
+        let n = count_rows(b, i, cols, mut scratch)
+        l.rows.push(n)
+        l.total += n.to_u64()
+    }
+    l.read_fences(b)
+    l
+}
+
+/// Lays out only the lines a change touched.
+fn Layout.patch(mut l: Layout, b: TextBuf, c: Change) {
+    let scratch: Vec<u64> = []
+    let rows: Vec<u32> = Vec.with_capacity(b.lines.len())
+    for i in 0..c.line { rows.push(l.rows[i]) }
+    for i in 0..c.came { rows.push(count_rows(b, c.line + i, l.cols, mut scratch)) }
+    for i in c.line + c.gone..l.rows.len() { rows.push(l.rows[i]) }
+    l.rows = move rows
+    l.total = 0
+    for n in l.rows { l.total += n.to_u64() }
+    l.read_fences(b)
+}
+
+/// The line that row `row` belongs to, and the first row of that line.
+fn Layout.line_at(l: Layout, row: u64) -> (u64, u64) {
+    let first: u64 = 0
+    for i in 0..l.rows.len() {
+        let n = l.rows[i].to_u64()
+        if row < first + n || i + 1 == l.rows.len() { return (i, first) }
+        first += n
+    }
+    (0, 0)
+}
+
+/// The first row of line `line`.
+fn Layout.row_of(l: Layout, line: u64) -> u64 {
+    let first: u64 = 0
+    for i in 0..line { first += l.rows[i].to_u64() }
+    first
+}

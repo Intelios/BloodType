@@ -13,23 +13,29 @@ const EVENTS: u64 = 64
 const GRAB_SLOP: f32 = 4.0
 
 @derive(Copy, Eq)
-enum Grab { None, Chrome, Term, DivLeft, DivTerm }
+enum Grab { None, Chrome, Term, Text, DivLeft, DivTerm }
 
 struct App {
     m: Model
     sh: ui.Window
     scene: ui.Scene<Msg>
     tracker: ui.terminal.InputTracker
-    bold: u8
-    italic: u8
-    bold_italic: u8
     grab: Grab = .None
     x: f32 = -1.0
     y: f32 = -1.0
     over_chrome: bool = false
+    /// Clicks in quick succession in one place: two select a word, three a line.
+    clicks: u64 = 0
+    click_at: u64 = 0
+    click_x: f32 = 0.0
+    click_y: f32 = 0.0
     cursor: ui.PointerCursor = .Default
     ime_on: bool = false
     last_frame: u64 = 0
+    /// Something may have changed since the session was last written.
+    touched: bool = false
+    saved_at: u64 = 0
+    saved: str = ""
     open: bool = true
 }
 
@@ -72,14 +78,52 @@ fn App.enter_project(mut app: App) needs { Sys } {
 }
 
 fn App.files_changed(mut app: App) needs { Sys } {
-    if app.m.has_project() && app.m.projects[app.m.active].refresh_tree() { app.m.dirty = true }
+    if !app.m.has_project() { return }
+    let p = app.m.active
+    if app.m.projects[p].refresh_tree() { app.m.dirty = true }
+    for i in 0..app.m.projects[p].docs.len() { if app.m.projects[p].docs[i].catch_up() { app.m.dirty = true } }
 }
 
 fn App.tree_row(mut app: App, i: u64) needs { Sys } {
     if !app.m.has_project() || i >= app.m.projects[app.m.active].tree.len() { return }
     app.m.projects[app.m.active].selected = app.m.projects[app.m.active].tree[i].path.clone()
-    app.m.projects[app.m.active].toggle_folder(i)
+    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i) }
+    else { app.open_file(app.m.projects[app.m.active].selected, true) }
     app.m.dirty = true
+}
+
+fn App.open_file(mut app: App, path: str, preview: bool) needs { Sys } {
+    app.report(app.m.projects[app.m.active].open_file(path, preview))
+    if app.m.shown_doc() is .Some(_) { app.m.focus = .Editor }
+    app.m.dirty = true
+}
+
+fn App.save_doc(mut app: App, p: u64, i: u64) needs { Sys } {
+    app.report(app.m.projects[p].docs[i].save())
+    app.m.dirty = true
+}
+
+/// Closes a file, asking first if it has unsaved edits. Returns false when told to cancel.
+fn App.close_doc(mut app: App, p: u64, i: u64) -> bool needs { Sys } {
+    if app.m.projects[p].docs[i].buf.dirty() {
+        match ask(Question {
+            title: "Save changes to ${app.m.projects[p].docs[i].name}?"
+            info: "Your edits will be lost if you don't save them."
+            first: "Save", second: "Don't Save"
+        }) {
+            .First => {
+                app.save_doc(p, i)
+                // Still unsaved: the save failed, or the file changed on disk and needs a decision.
+                if app.m.projects[p].docs[i].buf.dirty() { app.m.projects[p].doc = i; return false }
+            }
+            .Second => {}
+            .Cancel => return false
+        }
+    }
+    let _ = app.m.projects[p].docs.try_remove(i)
+    app.m.projects[p].doc = after_close(app.m.projects[p].doc, i, app.m.projects[p].docs.len())
+    app.m.dirty = true
+    true
 }
 
 /// Asks for a name and place, starting in the selected folder, and makes an empty file there.
@@ -95,6 +139,7 @@ fn App.new_file(mut app: App) needs { Sys } {
     try { std.sys.write_text(path, "")? } catch { err => { app.report(.Some("Can't create ${path}: ${err}")); return } }
     app.m.projects[app.m.active].selected = path.clone()
     app.files_changed()
+    app.open_file(path, false)
 }
 
 fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
@@ -123,8 +168,42 @@ fn App.add_project(mut app: App, mux: view Mux, now: u64) needs { Sys } {
     app.show_project(mux, shown, now)
 }
 
+/// How many terminals, in one project or all of them, are running something.
+fn App.busy_terms(app: App, only: Option<u64>) -> u64 needs { Shim } {
+    let n: u64 = 0
+    for p in 0..app.m.projects.len() {
+        if only is .Some(want) && want != p { continue }
+        for t in app.m.projects[p].terms { if Shim.busy(t.shell) == 1 { n += 1 } }
+    }
+    n
+}
+
+fn running(n: u64) -> str { if n == 1 { "Something is still running in a terminal." } else { "Something is still running in ${n} terminals." } }
+
+/// Quits, asking first only if that would stop something. Unsaved text is kept for next time.
+fn App.quit(mut app: App) needs { Sys } {
+    let n = app.busy_terms(.None)
+    if n > 0 && ask(Question { title: "Quit BloodType?", info: "${running(n)} Quitting stops it.", first: "Quit" }) != .First { return }
+    app.open = false
+}
+
+/// Switches between light and dark along with macOS.
+fn App.set_look(mut app: App, dark: bool) needs { Sys } {
+    app.m.look = Look.of(dark)
+    app.m.dirty = true
+    let _ = app.sh.set_theme(if dark { .Dark } else { .Light })
+    for p in 0..app.m.projects.len() {
+        for t in 0..app.m.projects[p].terms.len() {
+            app.m.projects[p].terms[t].pane.set_custom_theme(term_theme(dark), if dark { .Dark } else { .Light })
+        }
+    }
+}
+
 fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
     if i >= app.m.projects.len() { return }
+    let n = app.busy_terms(.Some(i))
+    if n > 0 && ask(Question { title: "Close ${app.m.projects[i].name}?", info: "${running(n)} Closing the project stops it.", first: "Close" }) != .First { return }
+    while app.m.projects[i].docs.len() > 0 { if !app.close_doc(i, 0) { return } }
     while app.m.projects[i].terms.len() > 0 { app.drop_term(mux, i, 0) }
     let _ = app.m.projects.try_remove(i)
     app.m.active = after_close(app.m.active, i, app.m.projects.len())
@@ -153,11 +232,29 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
             }
         }
         .CloseTerm(t) => {
-            if app.m.has_project() { app.drop_term(mux, app.m.active, t) }
+            if !app.m.has_project() || t >= app.m.projects[app.m.active].terms.len() { return }
+            if Shim.busy(app.m.projects[app.m.active].terms[t].shell) == 1 && ask(Question {
+                title: "Close this terminal?", info: "Something is still running in it. Closing stops it.", first: "Close"
+            }) != .First { return }
+            app.drop_term(mux, app.m.active, t)
             app.sync_terms(mux, now)
         }
-        .TreeRow(i) => app.tree_row(i)
-        .NewFile => app.new_file()
+        .TreeRow(i) => { app.tree_row(i); app.sync_terms(mux, now) }
+        .NewFile => { app.new_file(); app.sync_terms(mux, now) }
+        .ShowDoc(i) => if app.m.has_project() && i < app.m.projects[app.m.active].docs.len() {
+            let p = app.m.active
+            // Clicking the tab that is already showing keeps it.
+            if app.m.projects[p].doc == i { app.m.projects[p].docs[i].preview = false }
+            app.m.projects[p].doc = i
+            app.m.focus = .Editor
+            app.sync_terms(mux, now)
+        }
+        .CloseDoc(i) => if app.m.has_project() && i < app.m.projects[app.m.active].docs.len() {
+            let _ = app.close_doc(app.m.active, i)
+            app.sync_terms(mux, now)
+        }
+        .Reload => if app.m.shown_doc() is .Some(i) { app.report(app.m.projects[app.m.active].docs[i].reload()) }
+        .KeepMine => if app.m.shown_doc() is .Some(i) { app.m.projects[app.m.active].docs[i].keep_mine() }
     }
 }
 
@@ -179,11 +276,15 @@ fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) 
     match key {
         'o' => app.add_project(mux, now)
         't' => app.handle(mux, .NewTerm, now)
-        'w' => if app.m.shown_term() is .Some(t) { app.handle(mux, .CloseTerm(t), now) }
-        'n' => app.new_file()
+        's' => if app.m.shown_doc() is .Some(i) { app.save_doc(app.m.active, i) }
+        'w' => {
+            if app.m.focus != .Term && app.m.shown_doc() is .Some(i) { app.handle(mux, .CloseDoc(i), now) }
+            else if app.m.focus == .Term && app.m.shown_term() is .Some(t) { app.handle(mux, .CloseTerm(t), now) }
+        }
+        'n' => app.handle(mux, .NewFile, now)
         'b' => { app.m.left_open = !app.m.left_open; app.sync_terms(mux, now) }
         'j' => { app.m.term_open = !app.m.term_open; app.sync_terms(mux, now) }
-        'q' => app.open = false
+        'q' => app.quit()
         _ => return false
     }
     true
@@ -194,13 +295,19 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
     app.x = ev.a.to_f32() / 16.0
     app.y = ev.b.to_f32() / 16.0
     let in_term = inside(a.term, app.x, app.y)
+    let in_text = app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)
     if ev.kind == ui.engine.EV_DOWN {
         app.grab = if std.f32.abs(app.x - a.div_left) <= GRAB_SLOP { .DivLeft }
             else if std.f32.abs(app.x - a.div_term) <= GRAB_SLOP { .DivTerm }
             else if in_term { .Term }
+            else if in_text { .Text }
             else { .Chrome }
         if app.grab == .Term && app.m.focus != .Term {
             app.m.focus = .Term
+            app.sync_terms(mux, now)
+        }
+        if app.grab == .Text && app.m.focus != .Editor {
+            app.m.focus = .Editor
             app.sync_terms(mux, now)
         }
     }
@@ -208,6 +315,7 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         .DivLeft => { app.m.left_w = clamp(app.x, LEFT_MIN, app.m.w); app.sync_terms(mux, now) }
         .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.sync_terms(mux, now) }
         .Term => app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now)
+        .Text => app.text_pointer(ev, now)
         .Chrome => app.chrome_input(ev)
         .None => {
             if in_term { app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now) }
@@ -227,7 +335,9 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         app.m.notice = ""
         app.m.dirty = true
     }
-    if k == ui.engine.EV_QUIT { app.open = false; return }
+    if k == ui.engine.EV_QUIT { app.quit(); return }
+    if k == EV_LOOK { app.set_look(Shim.is_dark() == 1); return }
+    app.touched = true
     if k == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -251,6 +361,10 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     let a = areas(app.m)
     if k == ui.engine.EV_SCROLL {
         if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
+        else if app.m.shown_doc() is .Some(i) && inside(text_area(app.m), app.x, app.y) {
+            app.m.projects[app.m.active].docs[i].y -= ev.b.to_f32() / 16.0
+            app.m.dirty = true
+        }
         else if inside(a.tree, app.x, app.y) && app.m.has_project() {
             let p = app.m.active
             let content = app.m.projects[p].tree.len().to_f32() * TREE_ROW_H + 12.0
@@ -261,7 +375,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         return
     }
     if k == ui.engine.EV_KEY && app.shortcut(mux, ev, now) { return }
-    if app.m.focus == .Term { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, ime, now) }
+    if app.m.focus == .Term { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, ime, now) } else { app.edit_event(ev, ime) }
 }
 
 /// Text the input method is composing or has just finished.
@@ -287,7 +401,7 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
     }
     let want: ui.PointerCursor = if app.grab == .DivLeft || app.grab == .DivTerm || (app.grab == .None && near) { .ResizeEW }
         else if link { .Pointer }
-        else if inside(a.term, app.x, app.y) { .Text }
+        else if inside(a.term, app.x, app.y) || (app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)) { .Text }
         else { .Default }
     if want != app.cursor {
         app.cursor = want
@@ -301,7 +415,14 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
             }
             _ => .None
         }
-        _ => .None
+        _ => match app.m.shown_doc() {
+            .Some(i) if app.m.focus != .Term && app.m.win_focused => {
+                let r = text_area(app.m)
+                let c = caret_rect(app.m, app.m.projects[app.m.active].docs[i])
+                .Some(ui.Rect.new(r.x + c.x, r.y + c.y, c.w, c.h))
+            }
+            _ => .None
+        }
     }
     match at {
         .Some(r) => app.ime_on = app.sh.set_ime_cursor(ui.ImeCursor.at(r, 0, 0))
@@ -311,6 +432,10 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
 
 /// Draws if anything on screen changed. Terminals that aren't shown are never drawn.
 fn App.present(mut app: App, now: u64) needs { Sys } {
+    if app.m.dirty && app.m.shown_doc() is .Some(i) {
+        let r = text_area(app.m)
+        app.m.projects[app.m.active].docs[i].fit(app.m.metrics, r.w, r.h)
+    }
     let shown = app.m.shown_term()
     let p = app.m.active
     if shown is .Some(t) {
@@ -347,6 +472,7 @@ fn until(deadline: Option<u64>, now: u64, wait: u64) -> u64 {
 fn App.wait_ms(app: App, now: u64) -> u64 {
     if app.m.dirty || app.sh.has_pending_submit() { return 0 }
     let wait = if app.scene.wants_frame() { 16 } else { SLEEP_MS }
+    if app.touched { wait = until(.Some(app.saved_at + SAVE_NS), now, wait) }
     for p in 0..app.m.projects.len() {
         for t in 0..app.m.projects[p].terms.len() {
             wait = until(app.m.projects[p].terms[t].pane.next_tick_deadline_ns(now), now, wait)
@@ -366,7 +492,9 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.buf.filled<u8>(1024, 0)
     Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
+    if (Shim.is_dark() == 1) != app.m.look.dark { app.set_look(!app.m.look.dark) }
     app.enter_project()
+    if app.m.has_project() { let _ = app.sh.set_title(app.m.projects[app.m.active].name) }
     app.sync_terms(mux, std.sys.Clock.now())
     while app.open {
         let wait = app.wait_ms(std.sys.Clock.now())
@@ -393,21 +521,30 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
             }
         }
         app.present(now)
+        if app.touched && now - app.saved_at >= SAVE_NS { app.save_session(now) }
     }
+    app.save_session(std.sys.Clock.now())
 }
 
 fn open_app() -> Option<App> needs { Sys } {
-    let sh = ui.Window.open(WINDOW_W, WINDOW_H, "BloodType", .Dark,
+    let dark = Shim.prepare() == 1
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, "BloodType", if dark { .Dark } else { .Light },
         ui.SurfaceMode.Standard { start_hidden: false, tabbed: true, min_w_pt: 640.0, min_h_pt: 400.0 })
     if !sh.is_open() { return .None }
     let scene = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
     scene.prefer(.Instant)
-    let bold = bind_font(mut sh, ui.FACE_USER, ["SF Mono", "Menlo"], 3)
-    let italic = bind_font(mut sh, ui.FACE_USER + 1, ["SFMono-RegularItalic", "Menlo-Italic"], 0)
-    let bold_italic = bind_font(mut sh, ui.FACE_USER + 2, ["SFMono-BoldItalic", "Menlo-BoldItalic"], 0)
-    let m = Model { w: WINDOW_W, h: WINDOW_H, look: Look.dark(), metrics: measure(sh) }
-    for path in std.os.args() { if m.project_at(path) is .None { m.projects.push(Project.at(path)) } }
-    .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new(), bold, italic, bold_italic })
+    let faces = Faces {
+        bold: bind_font(mut sh, ui.FACE_USER, ["SF Mono", "Menlo"], 3)
+        italic: bind_font(mut sh, ui.FACE_USER + 1, ["SFMono-RegularItalic", "Menlo-Italic"], 0)
+        bold_italic: bind_font(mut sh, ui.FACE_USER + 2, ["SFMono-BoldItalic", "Menlo-BoldItalic"], 0)
+    }
+    let m = Model { w: WINDOW_W, h: WINDOW_H, look: Look.of(dark), metrics: measure(sh), faces }
+    restore(mut m)
+    for path in std.os.args() {
+        if !path.starts_with("/") { continue }
+        if m.project_at(path) is .Some(i) { m.active = i } else { m.projects.push(Project.at(path)); m.active = m.projects.len() - 1 }
+    }
+    .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new() })
 }
 
 fn start() -> u8 needs { Sys, HostPost, std.tasks.Tasks } {

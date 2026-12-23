@@ -2,12 +2,18 @@
 namespace bloodtype
 
 @derive(Copy, Eq, Show)
-enum Focus { Term, Editor }
+enum Focus { Term, Editor, Find }
+
+/// Font slots for bold and italic text.
+@derive(Copy)
+struct Faces { bold: u8 = ui.FACE_MONO, italic: u8 = ui.FACE_MONO, bold_italic: u8 = ui.FACE_MONO }
 
 struct Term {
     id: u64
     pane: ui.terminal.PaneState
     title: str
+    /// The shell's process id.
+    shell: i32
 }
 
 struct Project {
@@ -17,6 +23,8 @@ struct Project {
     term: u64 = 0
     /// Terminals to start the first time this project is shown. Keeps launch light.
     asleep: u64 = 1
+    docs: Vec<Doc> = []
+    doc: u64 = 0
     tree: Vec<Node> = []
     /// How far the tree is scrolled, in points.
     tree_y: f32 = 0.0
@@ -34,6 +42,10 @@ enum Msg {
     CloseTerm(u64)
     TreeRow(u64)
     NewFile
+    ShowDoc(u64)
+    CloseDoc(u64)
+    Reload
+    KeepMine
 }
 
 struct Model {
@@ -49,6 +61,11 @@ struct Model {
     win_focused: bool = true
     look: Look
     metrics: ui.terminal.CellMetrics
+    faces: Faces = Faces {}
+    /// What the find bar is looking for, while it is open.
+    find: Option<str> = .None
+    /// Text an input method is still composing.
+    preedit: str = ""
     next_id: u64 = 1
     notice: str = ""
     dirty: bool = true
@@ -117,6 +134,15 @@ fn Project.at(path: str) -> Project {
 }
 
 fn Model.has_project(m: Model) -> bool { m.active < m.projects.len() }
+
+/// The index of the file on screen in the active project.
+fn Model.shown_doc(m: Model) -> Option<u64> {
+    if m.has_project() && m.projects[m.active].doc < m.projects[m.active].docs.len() { .Some(m.projects[m.active].doc) } else { .None }
+}
+
+fn Model.shown_conflict(m: Model) -> bool {
+    match m.shown_doc() { .Some(i) => m.projects[m.active].docs[i].conflict, .None => false }
+}
 
 /// The index of the project already open at `path`.
 fn Model.project_at(m: Model, path: str) -> Option<u64> {

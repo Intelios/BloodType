@@ -1,0 +1,119 @@
+/// Keyboard and mouse for the editor and its find bar.
+namespace bloodtype
+
+const DOUBLE_CLICK_NS: u64 = 400_000_000
+
+fn App.edit_event(mut app: App, ev: ui.engine.HostEvent, ime: str) needs { Sys } {
+    let .Some(i) = app.m.shown_doc() else { return }
+    let p = app.m.active
+    let k = ev.kind
+    if k == ui.engine.EV_PREEDIT { app.m.preedit = ime.clone(); app.m.dirty = true; return }
+    if k == ui.engine.EV_COMMIT || k == ui.engine.EV_TEXT {
+        let text = if k == ui.engine.EV_COMMIT { ime.clone() } else if ev.b > 0 { std.text.from_scalar(ev.b.to_u32()) } else { "" }
+        app.m.preedit = ""
+        if app.m.focus == .Find { app.find_typed(i, "${app.m.find ?? ""}${text}") } else { app.m.projects[p].docs[i].type_text(text) }
+        app.m.dirty = true
+        return
+    }
+    if k != ui.engine.EV_KEY { return }
+    let key = ui.engine.mac_key(ev.a)
+    let mods = ui.engine.mac_mods(ev.mods)
+    app.m.dirty = true
+    if app.find_key(i, key, mods) { return }
+    let page = std.num.max(1, (text_area(app.m).h / app.m.metrics.cell_h).to_u64().saturating_sub(2)).to_i64()
+    match key {
+        .Enter => { app.m.projects[p].docs[i].new_line(); return }
+        .Tab => { app.m.projects[p].docs[i].indent(mods.shift); return }
+        .Escape => { app.m.projects[p].docs[i].anchor = app.m.projects[p].docs[i].caret; return }
+        .Space => { app.m.projects[p].docs[i].type_text(" "); return }
+        .Up => { app.m.projects[p].docs[i].up_down(if mods.cmd { -1_000_000_000 } else { -1 }, mods.shift); return }
+        .Down => { app.m.projects[p].docs[i].up_down(if mods.cmd { 1_000_000_000 } else { 1 }, mods.shift); return }
+        .PageUp => { app.m.projects[p].docs[i].up_down(-page, mods.shift); return }
+        .PageDown => { app.m.projects[p].docs[i].up_down(page, mods.shift); return }
+        _ => {}
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => app.m.projects[p].docs[i].press(Step { right, unit }, extend)
+        .Delete { unit, right } => app.m.projects[p].docs[i].delete(right, unit)
+        .SelectAll => app.m.projects[p].docs[i].select_all()
+        .Undo => app.m.projects[p].docs[i].undo(false)
+        .Redo => app.m.projects[p].docs[i].undo(true)
+        .Copy => if app.m.projects[p].docs[i].has_selection() { let _ = app.sh.clipboard_write(app.m.projects[p].docs[i].selected_text()) }
+        .Cut => if app.m.projects[p].docs[i].has_selection() && app.sh.clipboard_write(app.m.projects[p].docs[i].selected_text()) {
+            app.m.projects[p].docs[i].paste("")
+        }
+        .Paste => if app.sh.clipboard_read() is .Some(clip) { app.m.projects[p].docs[i].paste(clip) }
+        .Pass => {}
+    }
+}
+
+/// Changes what the find bar looks for and jumps to the first match from here on.
+fn App.find_typed(mut app: App, i: u64, query: str) {
+    app.m.find = .Some(query.clone())
+    app.m.projects[app.m.active].docs[i].find(query, .Here)
+}
+
+/// Keys that open, steer and close the find bar. Returns false for any other key.
+fn App.find_key(mut app: App, i: u64, key: ui.KeyIn, mods: ui.Mods) -> bool needs { ui.WindowHost } {
+    let p = app.m.active
+    let ch: u32 = match key { .Char { ch } => ch, _ => 0 }
+    if mods.cmd && !mods.opt && !mods.ctrl {
+        if ch == 'f' && !mods.shift {
+            let picked = app.m.projects[p].docs[i].selected_text()
+            let query = if picked.is_empty() || picked.contains("\n") { (app.m.find ?? "").clone() } else { move picked }
+            app.m.find = .Some(query)
+            app.m.focus = .Find
+            return true
+        }
+        if ch == 'g' {
+            app.m.projects[p].docs[i].find(app.m.find ?? "", if mods.shift { .Back } else { .Next })
+            return true
+        }
+    }
+    if key == .Escape && app.m.find is .Some(_) {
+        app.m.find = .None
+        app.m.focus = .Editor
+        return true
+    }
+    if app.m.focus != .Find { return false }
+    let query = app.m.find ?? ""
+    match key {
+        .Enter => app.m.projects[p].docs[i].find(query, if mods.shift { .Back } else { .Next })
+        .Down => app.m.projects[p].docs[i].find(query, .Next)
+        .Up => app.m.projects[p].docs[i].find(query, .Back)
+        .Space => app.find_typed(i, "${query} ")
+        .Backspace => {
+            let keep = if mods.cmd || query.is_empty() { 0 } else { std.text.prev_grapheme(query, query.len()) }
+            app.find_typed(i, query[0..keep].clone())
+        }
+        .Char { .. } if ch == 'v' && mods.cmd => {
+            if app.sh.clipboard_read() is .Some(clip) {
+                let lines = clip.lines()
+                if !lines.is_empty() { app.find_typed(i, "${query}${lines[0]}") }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Clicking and dragging in the text.
+fn App.text_pointer(mut app: App, ev: ui.engine.HostEvent, now: u64) {
+    let .Some(i) = app.m.shown_doc() else { return }
+    let p = app.m.active
+    let r = text_area(app.m)
+    let at = app.m.projects[p].docs[i].hit(app.m.metrics, app.x - r.x, app.y - r.y)
+    if ev.kind == ui.engine.EV_DOWN {
+        let near = std.f32.abs(app.x - app.click_x) < 4.0 && std.f32.abs(app.y - app.click_y) < 4.0
+        app.clicks = if near && now - app.click_at < DOUBLE_CLICK_NS && app.clicks < 3 { app.clicks + 1 } else { 1 }
+        app.click_at = now
+        app.click_x = app.x
+        app.click_y = app.y
+        if app.clicks == 1 { app.m.projects[p].docs[i].move_to(at, ui.engine.mac_mods(ev.mods).shift) }
+        else { app.m.projects[p].docs[i].select_around(at, app.clicks == 3) }
+        app.m.dirty = true
+    } else if ev.kind == ui.engine.EV_MOVE && app.clicks == 1 && at != app.m.projects[p].docs[i].caret {
+        app.m.projects[p].docs[i].move_to(at, true)
+        app.m.dirty = true
+    }
+}
