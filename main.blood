@@ -11,6 +11,8 @@ const FRAME_NS: u64 = 8_000_000
 const SLEEP_MS: u64 = 60_000
 const EVENTS: u64 = 64
 const GRAB_SLOP: f32 = 4.0
+/// As much text as an input method can hand over at once.
+const IME_MAX: u64 = 1024
 
 @derive(Copy, Eq)
 enum Grab { None, Chrome, Term, Text, DivLeft, DivTerm }
@@ -136,7 +138,7 @@ fn App.new_file(mut app: App) needs { Sys } {
         })?
     } catch { err => { app.report(.Some("Can't ask where to put the file: ${err}")); .None } }
     let .Some(path) = move picked else { return }
-    try { std.sys.write_text(path, "")? } catch { err => { app.report(.Some("Can't create ${path}: ${err}")); return } }
+    try { write_doc(path, "")? } catch { err => { app.report(.Some("Can't create ${path}: ${err}")); return } }
     app.m.projects[app.m.active].selected = path.clone()
     app.files_changed()
     app.open_file(path, false)
@@ -353,7 +355,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         app.m.win_focused = k == ui.engine.EV_FOCUS
         app.grab = .None
         app.tracker = ui.terminal.InputTracker.new()
-        if k == ui.engine.EV_BLUR { app.chrome_input(ev) }
+        if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.chrome_input(ev) }
         app.sync_terms(mux, now)
         return
     }
@@ -382,11 +384,11 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
 fn App.ime_text(app: App, kind: u32, mut scratch: buf<u8>) -> str needs { ui.WindowHost } {
     if kind != ui.engine.EV_PREEDIT && kind != ui.engine.EV_COMMIT { return "" }
     let n = {
-        let into: [u8] = std.buf.slice_u8_mut(mut scratch, 0, 1024)
+        let into: [u8] = std.buf.slice_u8_mut(mut scratch, 0, IME_MAX)
         if kind == ui.engine.EV_PREEDIT { app.sh.ime_preedit(mut into) } else { app.sh.ime_commit(mut into) }
     }
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0..n { out.push_byte(scratch.get(i)) }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(n, IME_MAX))
+    for i in 0..std.num.min(n, IME_MAX) { out.push_byte(scratch.get(i)) }
     out.into_str_lossy()
 }
 
@@ -490,7 +492,7 @@ fn App.wait_ms(app: App, now: u64) -> u64 {
 
 fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
-    let scratch = std.buf.filled<u8>(1024, 0)
+    let scratch = std.buf.filled<u8>(IME_MAX, 0)
     Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
     if (Shim.is_dark() == 1) != app.m.look.dark { app.set_look(!app.m.look.dark) }
     app.enter_project()
