@@ -128,6 +128,14 @@ fn Model.shown_term(m: Model) -> Option<u64> {
     .Some(m.projects[m.active].term)
 }
 
+/// Pastes into a pane straight away; the SafePaste confirmation is for other apps.
+fn paste_now(mut pane: ui.terminal.PaneState, move text: str, now: u64, mut acts: Vec<ui.terminal.PaneAction>) {
+    pane.handle_input(.Paste(text), now, mut acts)
+    if pane.overlay is .SafePaste(_) {
+        pane.confirm_paste(mut acts)
+    }
+}
+
 fn App.term_actions(mut app: App, mux: view Mux, p: u64, t: u64, move acts: Vec<ui.terminal.PaneAction>, now: u64, by_user: bool) needs { Sys } {
     for act in move acts {
         let id = app.m.projects[p].terms[t].id
@@ -138,7 +146,7 @@ fn App.term_actions(mut app: App, mux: view Mux, p: u64, t: u64, move acts: Vec<
             .RequestPaste => {
                 if by_user && app.sh.clipboard_read() is .Some(clip) && !clip.is_empty() {
                     let more: Vec<ui.terminal.PaneAction> = []
-                    app.m.projects[p].terms[t].pane.handle_input(.Paste(clip), now, mut more)
+                    paste_now(mut app.m.projects[p].terms[t].pane, move clip, now, mut more)
                     app.term_actions(mux, p, t, move more, now, false)
                 }
             }

@@ -1,0 +1,44 @@
+/// Terminal paste goes straight to the shell, without the SafePaste dialog.
+namespace bloodtype
+
+fn sent_text(actions: Vec<ui.terminal.PaneAction>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for act in actions {
+        if act is ui.terminal.PaneAction.SendBytes(b) {
+            out.push_bytes(b.view_of())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn feed_str(mut s: ui.terminal.PaneState, text: str, now: u64, mut actions: Vec<ui.terminal.PaneAction>) {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    s.feed(bytes.view_of(), now, mut actions)
+}
+
+test "multiline paste skips the confirmation" {
+    let s: ui.terminal.PaneState = ui.terminal.PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    paste_now(mut s, "echo a\necho b\n", 20u64, mut actions)
+    assert s.overlay is .None
+    assert sent_text(actions) == "echo a\recho b"
+}
+
+test "bracketed paste keeps its framing" {
+    let s: ui.terminal.PaneState = ui.terminal.PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    feed_str(mut s, "\x1b[?2004h", 10u64, mut actions)
+    actions.clear()
+    paste_now(mut s, "echo hi\n", 20u64, mut actions)
+    assert s.overlay is .None
+    assert sent_text(actions) == "\x1b[200~echo hi\n\x1b[201~"
+}
+
+test "a safe single-line paste is unchanged" {
+    let s: ui.terminal.PaneState = ui.terminal.PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = []
+    paste_now(mut s, "echo hi", 20u64, mut actions)
+    assert s.overlay is .None
+    assert sent_text(actions) == "echo hi"
+}
