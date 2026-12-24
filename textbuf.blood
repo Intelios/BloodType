@@ -31,8 +31,11 @@ struct TextBuf {
     redo: Vec<Edit> = []
     /// Text held by `undo`, to keep it bounded.
     undo_bytes: u64 = 0
-    /// How deep `undo` was when the file was last saved. `None`: that state is gone.
-    saved: Option<u64> = .Some(0)
+    /// The text as it was last saved, kept only while the buffer is edited.
+    saved_text: str = ""
+    has_saved_text: bool = false
+    /// The saved text can't be compared (the file was deleted or changed under us).
+    saved_lost: bool = false
     /// The next edit starts a new undo step.
     sealed: bool = true
     /// Incremented on every content change, for search caching and UI memoization.
@@ -65,11 +68,25 @@ fn TextBuf.of(move text: str) -> TextBuf {
     TextBuf { text: move text, lines: move lines }
 }
 
-fn TextBuf.dirty(b: TextBuf) -> bool { b.saved != .Some(b.undo.len()) }
+fn TextBuf.dirty(b: TextBuf) -> bool {
+    if b.saved_lost { return true }
+    if !b.has_saved_text { return false }
+    if b.text.len() != b.saved_text.len() { return true }
+    b.text != b.saved_text
+}
 
 fn TextBuf.mark_saved(mut b: TextBuf) {
-    b.saved = .Some(b.undo.len())
+    b.has_saved_text = false
+    b.saved_text = ""
+    b.saved_lost = false
     b.sealed = true
+}
+
+/// Counts the file as unsaved even if the text happens to match what was last saved here.
+fn TextBuf.mark_lost(mut b: TextBuf) {
+    b.has_saved_text = false
+    b.saved_text = ""
+    b.saved_lost = true
 }
 
 /// The line holding byte `at`.
@@ -134,7 +151,15 @@ fn TextBuf.splice(mut b: TextBuf, from: u64, to: u64, added: str) -> Change {
     let old_len = b.text.len()
     let del = to - from
     let ins = added.len()
-    if from == old_len && to == old_len {
+    let same = del == ins && (del == 0 || b.text[from..to] == added)
+    if !b.saved_lost && !b.has_saved_text && !same {
+        let next = std.text.with_capacity(old_len - del + ins)
+        next.push(b.text[0..from])
+        next.push(added)
+        next.push(b.text[to..old_len])
+        b.saved_text = std.mem.replace(mut b.text, move next)
+        b.has_saved_text = true
+    } else if from == old_len && to == old_len {
         b.text.push(added)
     } else {
         let next = std.text.with_capacity(old_len - del + ins)
@@ -142,6 +167,10 @@ fn TextBuf.splice(mut b: TextBuf, from: u64, to: u64, added: str) -> Change {
         next.push(added)
         next.push(b.text[to..old_len])
         b.text = move next
+    }
+    if b.has_saved_text && b.text.len() == b.saved_text.len() && b.text == b.saved_text {
+        b.has_saved_text = false
+        b.saved_text = ""
     }
     let ab: [u8] = added
     let first_nl = std.bytes.find_byte(ab, 0, ins, '\n')
@@ -182,7 +211,6 @@ fn TextBuf.splice(mut b: TextBuf, from: u64, to: u64, added: str) -> Change {
 fn TextBuf.replace(mut b: TextBuf, from: u64, to: u64, added: str, caret: u64, anchor: u64, join: Join) -> Change {
     let removed = b.text[from..to].clone()
     b.redo.clear()
-    if b.saved is .Some(n) && n > b.undo.len() { b.saved = .None }
     b.undo_bytes += removed.len() + added.len()
     let depth = b.undo.len()
     let joined = false
@@ -217,7 +245,6 @@ fn TextBuf.trim_undo(mut b: TextBuf) {
         if b.undo.try_remove(0) is .Some(old) {
             b.undo_bytes = b.undo_bytes.saturating_sub(old.removed.len() + old.added.len())
         }
-        b.saved = match b.saved { .Some(n) if n > 0 => .Some(n - 1), _ => .None }
     }
 }
 

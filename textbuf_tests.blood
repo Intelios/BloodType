@@ -102,6 +102,79 @@ test "a file is unsaved until undo returns to the saved text" {
     assert b.dirty()
 }
 
+test "removing an edit by hand clears the unsaved mark" {
+    let b = TextBuf.of("x")
+    let _ = b.replace(1, 1, "a", 1, 1, .Typing)
+    let _ = b.replace(1, 2, "", 1, 1, .Backspace)
+    assert b.text == "x"
+    assert !b.dirty()
+    // Undo still steps through the edit and its reversal.
+    let _ = b.step_back()
+    assert b.text == "xa"
+    assert b.dirty()
+    let _ = b.step_back()
+    assert b.text == "x"
+    assert !b.dirty()
+    let _ = b.step_on()
+    assert b.text == "xa"
+    assert b.dirty()
+    let _ = b.step_on()
+    assert b.text == "x"
+    assert !b.dirty()
+}
+
+test "typing or pasting several characters and removing them again is not unsaved" {
+    let b = TextBuf.of("x")
+    let _ = b.replace(1, 1, "abc", 1, 1, .Typing)
+    let _ = b.replace(3, 4, "", 3, 3, .Backspace)
+    let _ = b.replace(2, 3, "", 2, 2, .Backspace)
+    let _ = b.replace(1, 2, "", 1, 1, .Backspace)
+    assert b.text == "x"
+    assert !b.dirty()
+
+    let b = TextBuf.of("x")
+    let _ = b.replace(1, 1, "abc", 1, 1, .Never)
+    let _ = b.replace(3, 4, "", 3, 3, .Backspace)
+    let _ = b.replace(2, 3, "", 2, 2, .Backspace)
+    let _ = b.replace(1, 2, "", 1, 1, .Backspace)
+    assert b.text == "x"
+    assert !b.dirty()
+}
+
+test "reverting edits that were separated by another edit clears the unsaved mark" {
+    let b = TextBuf.of("ab")
+    let _ = b.replace(0, 1, "x", 0, 0, .Never)
+    let _ = b.replace(2, 2, "y", 2, 2, .Never)
+    assert b.text == "xby"
+    let _ = b.replace(2, 3, "", 2, 2, .Never)
+    assert b.text == "xb"
+    assert b.dirty()
+    let _ = b.replace(0, 1, "a", 0, 0, .Never)
+    assert b.text == "ab"
+    assert !b.dirty()
+}
+
+test "deleting text and typing it back is not unsaved" {
+    let b = TextBuf.of("ab")
+    let _ = b.replace(1, 2, "", 1, 1, .Backspace)
+    assert b.dirty()
+    let _ = b.replace(1, 1, "b", 1, 1, .Typing)
+    assert b.text == "ab"
+    assert !b.dirty()
+}
+
+test "reverting to the saved text after saving is clean only at that text" {
+    let b = TextBuf.of("a")
+    let _ = b.replace(1, 1, "b", 1, 1, .Typing)
+    b.mark_saved()
+    let _ = b.replace(1, 2, "", 1, 1, .Backspace)
+    assert b.text == "a"
+    assert b.dirty()
+    let _ = b.replace(1, 1, "b", 1, 1, .Typing)
+    assert b.text == "ab"
+    assert !b.dirty()
+}
+
 test "an empty file has one line and takes edits" {
     let b = TextBuf.of("")
     assert b.lines.len() == 1

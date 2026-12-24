@@ -52,7 +52,7 @@ fn Doc.catch_up(mut d: Doc) -> bool needs { std.sys.Fs } {
     let .Some(_) = now else {
         // Deleted. Keep the text and show it as unsaved, so it isn't lost.
         d.stamp = .None
-        d.buf.saved = .None
+        d.buf.mark_lost()
         return true
     }
     let text = try { std.sys.Fs.read_text(d.path)? } catch {
@@ -83,7 +83,7 @@ fn Doc.reload(mut d: Doc) -> Option<str> needs { std.sys.Fs } {
 fn Doc.keep_mine(mut d: Doc) needs { std.sys.Fs } {
     d.stamp = stamp_of(d.path)
     d.conflict = false
-    d.buf.saved = .None
+    d.buf.mark_lost()
 }
 
 /// Shows a file, opening it if needed. `preview` files give way to the next one opened.

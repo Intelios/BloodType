@@ -113,6 +113,22 @@ test "moving down through a short line comes back to the same column" {
     assert d.caret == 15
 }
 
+test "adding and removing a letter leaves the file clean" {
+    let d = doc("hello", 80)
+    d.move_to(5, false)
+    d.type_text("a")
+    assert d.buf.dirty()
+    d.delete(false, .Grapheme)
+    assert d.buf.text == "hello"
+    assert !d.buf.dirty()
+    d.undo(false)
+    assert d.buf.text == "helloa"
+    assert d.buf.dirty()
+    d.undo(true)
+    assert d.buf.text == "hello"
+    assert !d.buf.dirty()
+}
+
 test "undo goes back a word at a time" {
     let d = doc("", 80)
     for c in "one two".chars() { d.type_text(std.text.from_scalar(c)) }

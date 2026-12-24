@@ -76,7 +76,7 @@ fn SavedDoc.recall(s: SavedDoc) -> Option<Doc> needs { std.sys.Fs } {
     let d = match s.unsaved {
         .Some(text) => {
             let d = Doc.of(s.path, text.clone(), was, 0)
-            d.buf.saved = .None
+            d.buf.mark_lost()
             let now = stamp_of(s.path)
             d.conflict = now is .Some(_) && now != was
             move d
