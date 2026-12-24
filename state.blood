@@ -14,11 +14,15 @@ struct Term {
     title: str
     /// The shell's process id.
     shell: i32
+    /// Monotonic deadline to compress cold scrollback while hidden (`0` = none).
+    hidden_compress_at: u64 = 0
 }
 
 struct Project {
     path: str
     name: str
+    /// Cached two-letter tile label computed once from `name`.
+    initials: str = ""
     terms: Vec<Term> = []
     term: u64 = 0
     /// Terminals to start the first time this project is shown. Keeps launch light.
@@ -28,6 +32,8 @@ struct Project {
     docs: Vec<Doc> = []
     doc: u64 = 0
     tree: Vec<Node> = []
+    /// Bumped whenever `tree` contents change, for UI memoization.
+    tree_rev: u64 = 0
     /// How far the tree is scrolled, in points.
     tree_y: f32 = 0.0
     /// Path of the last file or folder clicked.
@@ -61,6 +67,8 @@ struct Model {
     rail_y: f32 = 0.0
     hover: Option<u64> = .None
     icons: Map<str, ui.ImageId> = Map.new()
+    /// Bumped whenever an icon or symbol image is uploaded, replaced, or cleared.
+    icons_rev: u64 = 0
     left_open: bool = true
     term_open: bool = true
     focus: Focus = .Term
@@ -132,7 +140,9 @@ fn base_name(path: str) -> str {
 }
 
 fn Project.at(path: str) -> Project {
-    Project { path: path.clone(), name: base_name(path) }
+    let name = base_name(path)
+    let ini = initials(name)
+    Project { path: path.clone(), name: move name, initials: move ini }
 }
 
 fn Model.has_project(m: Model) -> bool { m.active < m.projects.len() }
@@ -154,6 +164,11 @@ fn Model.project_at(m: Model, path: str) -> Option<u64> {
 
 /// (project, terminal) holding the terminal with this id.
 fn Model.find_term(m: Model, id: u64) -> Option<(u64, u64)> {
+    if m.has_project() {
+        let p = m.active
+        let t = m.projects[p].term
+        if t < m.projects[p].terms.len() && m.projects[p].terms[t].id == id { return .Some((p, t)) }
+    }
     for p in 0..m.projects.len() {
         for t in 0..m.projects[p].terms.len() {
             if m.projects[p].terms[t].id == id { return .Some((p, t)) }

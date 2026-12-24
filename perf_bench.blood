@@ -1,0 +1,216 @@
+/// Benchmarks for BloodType's hot paths: editing, wrapping, markdown styling, search, icons, and UI frames.
+namespace bloodtype
+
+priv fn sample_md(repeats: u64) -> str {
+    let out = std.text.with_capacity(repeats * 640)
+    for i in 0..repeats {
+        out.push("# Section ${i}: Performance Notes\n")
+        out.push("Regular prose with **bold text**, *italic emphasis*, `inline_code()`, and a [BloodType link](https://github.com/anomalyco/blood) plus https://example.com/docs/v1.\n")
+        out.push("- [x] Check *soft wrapping* on a longer line that wraps past eighty columns so wrap_line and cells both have real work to do across spaces and hyphens-in-words.\n")
+        out.push("\tIndented\tline\twith\ttabs\tand UTF-8: café 漢字 🚀.\n")
+        out.push("> Quoted line with **nested _emphasis_** and `backticks`.\n")
+        out.push("```blood\n")
+        out.push("fn example(x: u64) -> u64 { x * 2 + 1 }\n")
+        out.push("// BloodType keeps fenced code coloured.\n")
+        out.push("```\n")
+        out.push("---\n")
+    }
+    out
+}
+
+pub fn bench_wrap_large_doc(mut b: std.perf.Bencher) -> u64 {
+    let buf = TextBuf.of(sample_md(200))
+    let acc: u64 = 0
+    while b.step() {
+        let l = Layout.of(buf, 80)
+        acc = acc.wrapping_add(l.total)
+    }
+    acc
+}
+
+pub fn bench_typing_large_doc(mut b: std.perf.Bencher) -> u64 {
+    let d = Doc.of("/p/bench.md", sample_md(200), .None)
+    d.layout = Layout.of(d.buf, 80)
+    let mid = d.buf.lines[d.buf.lines.len() / 2]
+    d.move_to(mid, false)
+    let acc: u64 = 0
+    while b.step() {
+        d.type_text("x")
+        d.delete(false, .Grapheme)
+        acc = acc.wrapping_add(d.layout.total)
+    }
+    acc
+}
+
+pub fn bench_scroll_lookups(mut b: std.perf.Bencher) -> u64 {
+    let buf = TextBuf.of(sample_md(200))
+    let l = Layout.of(buf, 80)
+    let lines = buf.lines.len()
+    let total = l.total
+    let acc: u64 = 0
+    while b.step() {
+        for k in 0..200 {
+            let r = (k * 17) % total
+            let (ln, first) = l.line_at(r)
+            let back = l.row_of((k * 13) % lines)
+            acc = acc.wrapping_add(ln + first + back)
+        }
+    }
+    acc
+}
+
+pub fn bench_mdstyle_large_doc(mut b: std.perf.Bencher) -> u64 {
+    let buf = TextBuf.of(sample_md(200))
+    let l = Layout.of(buf, 80)
+    let spans: Vec<Span> = []
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..buf.lines.len() {
+            style_line(buf.text, buf.lines[i], buf.line_end(i), l.fence[i], mut spans)
+            acc = acc.wrapping_add(spans.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_find_all(mut b: std.perf.Bencher) -> u64 {
+    let text = sample_md(300)
+    let acc: u64 = 0
+    while b.step() {
+        let hits = find_all(text, "bloodtype")
+        acc = acc.wrapping_add(hits.len())
+    }
+    acc
+}
+
+pub fn bench_icon_lookups(mut b: std.perf.Bencher) -> u64 {
+    let files: [str; 16] = [
+        "main.blood", "README.md", "package.json", "CLAUDE.md", "types.d.ts", "mac_shim.m",
+        "Cargo.toml", "index.tsx", "styles.css", "Makefile", ".gitignore", "app.py",
+        "config.yaml", "schema.sql", "unknown.zzz", "NOTES.MD",
+    ]
+    let dirs: [str; 8] = ["src", "docs", ".github", "__tests__", "native", "scripts", "build", "zebra"]
+    let acc: u64 = 0
+    while b.step() {
+        for _ in 0..20 {
+            for f in files { acc = acc.wrapping_add(file_icon(f).len()) }
+            for d in dirs { acc = acc.wrapping_add(folder_icon(d, false).len() + folder_icon(d, true).len()) }
+        }
+    }
+    acc
+}
+
+priv fn bench_model() -> Model {
+    let m = Model { w: 1680.0, h: 1050.0, look: Look.dark(), metrics: ui.terminal.CellMetrics.default_mono() }
+    for i in 0..7 { m.add_project("/work/project-${i}") }
+    for i in 0..200 {
+        let is_dir = i % 15 == 0
+        m.projects[0].tree.push(Node {
+            path: "/work/project-0/dir/file_${i}.blood"
+            name: if is_dir { "folder_${i}" } else { "file_${i}.blood" }
+            depth: if is_dir { 0 } else { 1 }
+            is_dir
+            open: is_dir
+        })
+    }
+    m.projects[0].selected = "/work/project-0/dir/file_1.blood"
+    let d = Doc.of("/work/project-0/README.md", sample_md(60), .None)
+    d.layout = Layout.of(d.buf, 80)
+    m.projects[0].docs.push(move d)
+    for i in 0..4 {
+        m.projects[0].docs.push(Doc.of("/work/project-0/doc_${i}.md", "# Doc ${i}\nHello\n", .None))
+    }
+    let pane = ui.terminal.PaneState.with_scrollback(45, 90, .Dark, SCROLLBACK, .MacOs)
+    pane.set_metrics(m.metrics, FONT_PT)
+    pane.set_custom_theme(term_theme(true), .Dark)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    let out = std.bytes.Bytes.new()
+    for i in 0..45 {
+        out.push_str("\x1b[32m[ok]\x1b[0m compiled module_${i}.blood in 12ms (0 warnings)\r\n")
+    }
+    pane.feed(out.view_of(), 1_000_000, mut acts)
+    m.projects[0].terms.push(Term { id: 1, pane: move pane, title: "zsh", shell: 0 })
+    m
+}
+
+pub fn bench_ui_frame_full(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model()
+    let scene = ui.Scene.open<Msg>(512, m.w, m.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let acc: u64 = 0
+    while b.step() {
+        scene.invalidate()
+        let _ = scene.step_outline_with(m, mut shell, text, draw)
+        acc = acc.wrapping_add(scene.node_count())
+    }
+    acc
+}
+
+pub fn bench_ui_frame_term_tick(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model()
+    let scene = ui.Scene.open<Msg>(512, m.w, m.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    let line = std.bytes.Bytes.new()
+    line.push_str("\x1b[36mstream\x1b[0m line output 12345\r\n")
+    let now: u64 = 10_000_000
+    let acc: u64 = 0
+    while b.step() {
+        acts.clear()
+        m.projects[0].terms[0].pane.feed(line.view_of(), now, mut acts)
+        now += 8_000_000
+        scene.invalidate()
+        let _ = scene.step_outline_with(m, mut shell, text, draw)
+        acc = acc.wrapping_add(scene.node_count())
+    }
+    acc
+}
+
+pub fn bench_ui_frame_editor_type(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model()
+    m.focus = .Editor
+    let scene = ui.Scene.open<Msg>(512, m.w, m.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let acc: u64 = 0
+    while b.step() {
+        m.projects[0].docs[0].type_text("a")
+        m.projects[0].docs[0].delete(false, .Grapheme)
+        scene.invalidate()
+        let _ = scene.step_outline_with(m, mut shell, text, draw)
+        acc = acc.wrapping_add(scene.node_count())
+    }
+    acc
+}
+
+pub fn bench_tree_sort(mut b: std.perf.Bencher) -> u64 {
+    let base: Vec<Node> = []
+    for i in 0..300 {
+        let rev = 300 - i
+        base.push(Node {
+            path: "/p/Item_${rev}.blood"
+            name: if i % 2 == 0 { "Item_${rev}.blood" } else { "item_${rev}.md" }
+            depth: 0
+            is_dir: i % 10 == 0
+        })
+    }
+    let acc: u64 = 0
+    while b.step() {
+        let copy: Vec<Node> = []
+        for n in base { copy.push(Node { path: n.path.clone(), name: n.name.clone(), depth: n.depth, is_dir: n.is_dir, open: n.open }) }
+        copy.sort_by(node_order)
+        acc = acc.wrapping_add(copy.len())
+    }
+    acc
+}

@@ -33,6 +33,10 @@ struct App {
     click_y: f32 = 0.0
     cursor: ui.PointerCursor = .Default
     ime_on: bool = false
+    ime_rect: Option<ui.Rect> = .None
+    icons_dirty: bool = true
+    symbols_dark: Option<bool> = .None
+    icon_buf: buf<u8> = std.buf.new<u8>()
     last_frame: u64 = 0
     /// Something may have changed since the session was last written.
     touched: bool = false
@@ -68,12 +72,12 @@ fn shifted(ev: ui.engine.HostEvent, r: ui.Rect) -> ui.engine.HostEvent {
 fn App.chrome_input(mut app: App, ev: ui.engine.HostEvent) {
     if ui.engine.HostEvent.input(ev, app.x, app.y) is .Some(input) {
         app.scene.input_with(mut app.m, input, draw, on)
-        app.m.dirty = true
     }
 }
 
 /// Watches the shown project for changes, and catches up on any that happened while it wasn't.
 fn App.enter_project(mut app: App) needs { Sys } {
+    app.icons_dirty = true
     if !app.m.has_project() { watch_folder(""); return }
     watch_folder(app.m.projects[app.m.active].path)
     app.files_changed()
@@ -82,22 +86,25 @@ fn App.enter_project(mut app: App) needs { Sys } {
 fn App.files_changed(mut app: App) needs { Sys } {
     if !app.m.has_project() { return }
     let p = app.m.active
-    if app.m.projects[p].refresh_tree() { app.m.dirty = true }
+    if app.m.projects[p].refresh_tree() { app.m.dirty = true; app.icons_dirty = true }
     for i in 0..app.m.projects[p].docs.len() { if app.m.projects[p].docs[i].catch_up() { app.m.dirty = true } }
 }
 
 fn App.tree_row(mut app: App, i: u64) needs { Sys } {
     if !app.m.has_project() || i >= app.m.projects[app.m.active].tree.len() { return }
     app.m.projects[app.m.active].selected = app.m.projects[app.m.active].tree[i].path.clone()
-    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i) }
+    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i); app.icons_dirty = true }
     else { app.open_file(app.m.projects[app.m.active].selected, true) }
     app.m.dirty = true
+    app.touched = true
 }
 
 fn App.open_file(mut app: App, path: str, preview: bool) needs { Sys } {
-    app.report(app.m.projects[app.m.active].open_file(path, preview))
+    app.report(app.m.projects[app.m.active].open_file(path, preview, 0))
     if app.m.shown_doc() is .Some(_) { app.m.focus = .Editor }
     app.m.dirty = true
+    app.icons_dirty = true
+    app.touched = true
 }
 
 fn App.save_doc(mut app: App, p: u64, i: u64) needs { Sys } {
@@ -146,6 +153,7 @@ fn App.new_file(mut app: App) needs { Sys } {
 
 fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
     if i >= app.m.projects.len() { return }
+    if i != app.m.active { app.compress_shown(now) }
     app.m.active = i
     app.m.reveal_tile()
     app.enter_project()
@@ -216,12 +224,14 @@ fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys 
 }
 
 fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
+    if app.m.has_project() && app.m.projects[app.m.active].docs.len() > 0 { app.touched = true }
     match msg {
-        .ShowProject(i) => app.show_project(mux, i, now)
-        .AddProject => app.add_project(mux, now)
-        .CloseProject(i) => app.close_project(mux, i, now)
+        .ShowProject(i) => { app.show_project(mux, i, now); app.touched = true }
+        .AddProject => { app.add_project(mux, now); app.touched = true }
+        .CloseProject(i) => { app.close_project(mux, i, now); app.touched = true }
         .ShowTerm(t) => {
             if app.m.has_project() && t < app.m.projects[app.m.active].terms.len() {
+                if t != app.m.projects[app.m.active].term { app.compress_shown(now) }
                 app.m.projects[app.m.active].term = t
                 app.m.focus = .Term
                 app.sync_terms(mux, now)
@@ -232,6 +242,7 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
                 app.start_term(mux, app.m.active)
                 app.m.term_open = true
                 app.m.focus = .Term
+                app.touched = true
                 app.sync_terms(mux, now)
             }
         }
@@ -241,24 +252,27 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
                 title: "Close this terminal?", info: "Something is still running in it. Closing stops it.", first: "Close"
             }) != .First { return }
             app.drop_term(mux, app.m.active, t)
+            app.touched = true
             app.sync_terms(mux, now)
         }
         .TreeRow(i) => { app.tree_row(i); app.sync_terms(mux, now) }
-        .NewFile => { app.new_file(); app.sync_terms(mux, now) }
+        .NewFile => { app.new_file(); app.touched = true; app.sync_terms(mux, now) }
         .ShowDoc(i) => if app.m.has_project() && i < app.m.projects[app.m.active].docs.len() {
             let p = app.m.active
             // Clicking the tab that is already showing keeps it.
             if app.m.projects[p].doc == i { app.m.projects[p].docs[i].preview = false }
             app.m.projects[p].doc = i
             app.m.focus = .Editor
+            app.touched = true
             app.sync_terms(mux, now)
         }
         .CloseDoc(i) => if app.m.has_project() && i < app.m.projects[app.m.active].docs.len() {
             let _ = app.close_doc(app.m.active, i)
+            app.touched = true
             app.sync_terms(mux, now)
         }
-        .Reload => if app.m.shown_doc() is .Some(i) { app.report(app.m.projects[app.m.active].docs[i].reload()) }
-        .KeepMine => if app.m.shown_doc() is .Some(i) { app.m.projects[app.m.active].docs[i].keep_mine() }
+        .Reload => if app.m.shown_doc() is .Some(i) { app.report(app.m.projects[app.m.active].docs[i].reload()); app.touched = true }
+        .KeepMine => if app.m.shown_doc() is .Some(i) { app.m.projects[app.m.active].docs[i].keep_mine(); app.touched = true }
     }
 }
 
@@ -286,8 +300,13 @@ fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) 
             else if app.m.focus == .Term && app.m.shown_term() is .Some(t) { app.handle(mux, .CloseTerm(t), now) }
         }
         'n' => app.handle(mux, .NewFile, now)
-        'b' => { app.m.left_open = !app.m.left_open; app.sync_terms(mux, now) }
-        'j' => { app.m.term_open = !app.m.term_open; app.sync_terms(mux, now) }
+        'b' => { app.m.left_open = !app.m.left_open; app.icons_dirty = true; app.touched = true; app.sync_terms(mux, now) }
+        'j' => {
+            if app.m.term_open { app.compress_shown(now) }
+            app.m.term_open = !app.m.term_open
+            app.touched = true
+            app.sync_terms(mux, now)
+        }
         'q' => app.quit()
         _ => return false
     }
@@ -318,10 +337,10 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         }
     }
     match app.grab {
-        .DivLeft => { app.m.left_w = clamp(app.x - RAIL_W, LEFT_MIN, app.m.w); app.sync_terms(mux, now) }
-        .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.sync_terms(mux, now) }
+        .DivLeft => { app.m.left_w = clamp(app.x - RAIL_W, LEFT_MIN, app.m.w); app.touched = true; app.sync_terms(mux, now) }
+        .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.touched = true; app.sync_terms(mux, now) }
         .Term => app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now)
-        .Text => app.text_pointer(ev, now)
+        .Text => { app.text_pointer(ev, now); app.touched = true }
         .Chrome => app.chrome_input(ev)
         .None => {
             if in_term { app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now) }
@@ -331,6 +350,7 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         }
     }
     if ev.kind == ui.engine.EV_UP { app.grab = .None }
+    app.sync_cursor()
 }
 
 fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now: u64) needs { Sys } {
@@ -343,7 +363,6 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     }
     if k == ui.engine.EV_QUIT { app.quit(); return }
     if k == EV_LOOK { app.set_look(Shim.is_dark() == 1); return }
-    app.touched = true
     if k == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -351,6 +370,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.m.w = w
             app.m.h = h
             app.m.scroll_rail(0.0)
+            app.icons_dirty = true
             app.chrome_input(ev)
             app.sync_terms(mux, now)
         }
@@ -371,6 +391,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         else if app.m.shown_doc() is .Some(i) && inside(text_area(app.m), app.x, app.y) {
             app.m.projects[app.m.active].docs[i].y -= ev.b.to_f32() / 16.0
             app.m.dirty = true
+            app.touched = true
         }
         else if app.x < RAIL_W {
             app.m.scroll_rail(-ev.b.to_f32() / 16.0)
@@ -382,12 +403,14 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             let content = app.m.projects[p].tree.len().to_f32() * TREE_ROW_H + 12.0
             app.m.projects[p].tree_y = clamp_scroll(app.m.projects[p].tree_y - ev.b.to_f32() / 16.0, content, a.tree.h)
             app.m.dirty = true
+            app.icons_dirty = true
         }
         else { app.chrome_input(ev) }
         return
     }
     if k == ui.engine.EV_KEY && app.shortcut(mux, ev, now) { return }
-    if app.m.focus == .Term { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, ime, now) } else { app.edit_event(ev, ime) }
+    if app.m.focus == .Term { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, ime, now) }
+    else { app.edit_event(ev, ime); app.touched = true }
 }
 
 /// Text the input method is composing or has just finished.
@@ -436,9 +459,12 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
             _ => .None
         }
     }
-    match at {
-        .Some(r) => app.ime_on = app.sh.set_ime_cursor(ui.ImeCursor.at(r, 0, 0))
-        .None => if app.ime_on { app.ime_on = false; let _ = app.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    if at != app.ime_rect {
+        app.ime_rect = at
+        match at {
+            .Some(r) => app.ime_on = app.sh.set_ime_cursor(ui.ImeCursor.at(r, 0, 0))
+            .None => if app.ime_on { app.ime_on = false; let _ = app.sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+        }
     }
 }
 
@@ -447,11 +473,14 @@ fn App.present(mut app: App, now: u64) needs { Sys } {
     if app.m.dirty && app.m.shown_doc() is .Some(i) {
         let r = text_area(app.m)
         app.m.projects[app.m.active].docs[i].fit(app.m.metrics, r.w, r.h)
+        if app.m.find is .Some(q) && !q.is_empty() {
+            app.m.projects[app.m.active].docs[i].sync_find(q)
+        }
     }
     let shown = app.m.shown_term()
     let p = app.m.active
     if shown is .Some(t) {
-        if now - app.last_frame < FRAME_NS && !app.m.dirty { return }
+        if now.saturating_sub(app.last_frame) < FRAME_NS && !app.m.dirty && !app.scene.wants_frame_now() { return }
         if app.m.projects[p].terms[t].pane.has_pending_snapshot() { app.m.projects[p].terms[t].pane.flush_snapshot() }
         if app.m.projects[p].terms[t].pane.has_pending_media_sync() { app.m.projects[p].terms[t].pane.sync_gpu_media(mut app.sh) }
         if app.m.projects[p].terms[t].pane.dirty { app.m.dirty = true }
@@ -459,11 +488,14 @@ fn App.present(mut app: App, now: u64) needs { Sys } {
     }
     if app.m.dirty { app.ready_icons() }
     let retry = app.sh.has_pending_submit()
-    if !app.m.dirty && !retry { return }
+    let need_step = app.m.dirty || app.scene.wants_frame_now()
+    if !need_step && !retry { return }
     let kind: ui.engine.FrameKind = .Idle
     if app.m.dirty {
         app.m.dirty = false
         app.scene.invalidate()
+    }
+    if need_step {
         kind = app.scene.step_host_with(app.m, mut app.sh, draw)
     }
     if !(kind is .Idle) || retry {
@@ -481,21 +513,41 @@ fn until(deadline: Option<u64>, now: u64, wait: u64) -> u64 {
     }
 }
 
+/// Whether a hidden terminal needs `PaneState.tick` (pending resize or active overlay).
+priv fn hidden_needs_tick(pane: ui.terminal.PaneState) -> bool {
+    (pane.pending_resize is .Some(_)) || !(pane.overlay is .None)
+}
+
 /// How long the window can sleep, in milliseconds.
 fn App.wait_ms(app: App, now: u64) -> u64 {
-    if app.m.dirty || app.sh.has_pending_submit() { return 0 }
+    if app.m.dirty || app.scene.wants_frame_now() || app.sh.has_pending_submit() { return 0 }
     let wait = if app.scene.wants_frame() { 16 } else { SLEEP_MS }
     if app.touched { wait = until(.Some(app.saved_at + SAVE_NS), now, wait) }
+    let shown = app.m.shown_term()
     for p in 0..app.m.projects.len() {
         for t in 0..app.m.projects[p].terms.len() {
-            wait = until(app.m.projects[p].terms[t].pane.next_tick_deadline_ns(now), now, wait)
-        }
-    }
-    if app.m.shown_term() is .Some(t) {
-        let p = app.m.active
-        wait = until(app.m.projects[p].terms[t].pane.next_animation_deadline_ns(), now, wait)
-        if app.m.projects[p].terms[t].pane.dirty || app.m.projects[p].terms[t].pane.has_pending_snapshot() {
-            wait = until(.Some(app.last_frame + FRAME_NS), now, wait)
+            let is_shown = p == app.m.active && shown == .Some(t)
+            if is_shown {
+                let pane = app.m.projects[p].terms[t].pane
+                wait = until(pane.next_animation_deadline_ns(), now, wait)
+                let frame_due = app.last_frame + FRAME_NS
+                if pane.dirty || pane.has_pending_snapshot() {
+                    wait = until(.Some(frame_due), now, wait)
+                }
+                // Avoid waking at 0ms when the only pending tick work is a frame-paced snapshot flush.
+                let only_snap = pane.has_pending_snapshot() && now < frame_due
+                    && (pane.pending_resize is .None) && (pane.sync_hold_since_ns is .None)
+                    && !pane.find_dirty && (pane.drag is .None)
+                if !only_snap {
+                    wait = until(pane.next_tick_deadline_ns(now), now, wait)
+                }
+            } else {
+                if hidden_needs_tick(app.m.projects[p].terms[t].pane) {
+                    wait = until(app.m.projects[p].terms[t].pane.next_tick_deadline_ns(now), now, wait)
+                }
+                let at = app.m.projects[p].terms[t].hidden_compress_at
+                if at > 0 { wait = until(.Some(at), now, wait) }
+            }
         }
     }
     wait
@@ -504,12 +556,16 @@ fn App.wait_ms(app: App, now: u64) -> u64 {
 fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.buf.filled<u8>(IME_MAX, 0)
+    let tick_acts: Vec<ui.terminal.PaneAction> = []
     Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
     if (Shim.is_dark() == 1) != app.m.look.dark { app.set_look(!app.m.look.dark) }
     app.enter_project()
     app.m.reveal_tile()
     if app.m.has_project() { let _ = app.sh.set_title(app.m.projects[app.m.active].name) }
     app.sync_terms(mux, std.sys.Clock.now())
+    app.present(std.sys.Clock.now())
+    // Return temporary startup allocations (session restore, directory listing, initial icon raster) to the OS.
+    let _ = std.mem.trim_heap()
     while app.open {
         let wait = app.wait_ms(std.sys.Clock.now())
         let n = {
@@ -527,11 +583,36 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
             }
         }
         app.take_output(mux, now)
+        let shown = app.m.shown_term()
         for p in 0..app.m.projects.len() {
             for t in 0..app.m.projects[p].terms.len() {
-                let acts: Vec<ui.terminal.PaneAction> = []
-                app.m.projects[p].terms[t].pane.tick(now, mut acts)
-                app.term_actions(mux, p, t, move acts, now, false)
+                let is_shown = p == app.m.active && shown == .Some(t)
+                if is_shown {
+                    // Coalesce burst output to FRAME_NS (120 Hz) before rebuilding snapshots.
+                    let frame_ready = now >= app.last_frame + FRAME_NS || app.m.dirty
+                    let need_urgent = (app.m.projects[p].terms[t].pane.pending_resize is .Some(_))
+                        || (app.m.projects[p].terms[t].pane.sync_hold_since_ns is .Some(_))
+                        || !app.m.projects[p].terms[t].pane.has_pending_snapshot()
+                    if frame_ready || need_urgent {
+                        tick_acts.clear()
+                        app.m.projects[p].terms[t].pane.tick(now, mut tick_acts)
+                        if !tick_acts.is_empty() {
+                            let todo = std.mem.replace(mut tick_acts, [])
+                            app.term_actions(mux, p, t, move todo, now, false)
+                        }
+                    }
+                } else {
+                    if hidden_needs_tick(app.m.projects[p].terms[t].pane) {
+                        tick_acts.clear()
+                        app.m.projects[p].terms[t].pane.tick(now, mut tick_acts)
+                        if !tick_acts.is_empty() {
+                            let todo = std.mem.replace(mut tick_acts, [])
+                            app.term_actions(mux, p, t, move todo, now, false)
+                        }
+                    }
+                    let at = app.m.projects[p].terms[t].hidden_compress_at
+                    if at > 0 && now >= at { app.compress_hidden(p, t, now, 16) }
+                }
             }
         }
         app.present(now)
@@ -545,7 +626,7 @@ fn open_app() -> Option<App> needs { Sys } {
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, "BloodType", if dark { .Dark } else { .Light },
         ui.SurfaceMode.Standard { start_hidden: false, tabbed: true, min_w_pt: 640.0, min_h_pt: 400.0 })
     if !sh.is_open() { return .None }
-    let scene = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
+    let scene = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
     scene.prefer(.Instant)
     let faces = Faces {
         bold: bind_font(mut sh, ui.FACE_USER, ["SF Mono", "Menlo"], 3)
@@ -566,18 +647,21 @@ fn start() -> u8 needs { Sys, HostPost, std.tasks.Tasks } {
     let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => { app.scene.close(); app.sh.close(); return 3 } }
     let waker = poller.waker(MUX_WAKER_TOKEN) catch { std.sys.IoError { .. } => { pw_close_poller(mut poller); app.scene.close(); app.sh.close(); return 3 } }
     let shared = mux_new_shared(move poller, app.sh.host_handle())
+    let events_ready = std.sync.Shared.new_atomic<u32>(0u32)
     let parent = std.perf.thread_id()
     scope {
-        let worker = fork { mux_worker_main(parent, shared.share()) }
-        let mux = Mux { shared: shared.share(), waker: waker.share() }
+        let worker = fork { mux_worker_main(parent, shared.share(), events_ready.share()) }
+        let mux = Mux { shared: shared.share(), events_ready: events_ready.share(), waker: waker.share() }
         app.run(mux)
-        let Mux { shared: s, waker: w } = move mux
+        let Mux { shared: s, events_ready: er, waker: w } = move mux
         mux_release_shared(move s)
+        std.sync.Shared.release_atomic(move er)
         std.sys.Waker.release(move w)
         mux_signal_shutdown(shared, waker)
         std.tasks.Task.join_ok(move worker)
     }
     mux_release_shared(move shared)
+    std.sync.Shared.release_atomic(move events_ready)
     std.sys.Waker.release(move waker)
     app.scene.close()
     app.sh.close()

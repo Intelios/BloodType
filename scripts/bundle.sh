@@ -12,7 +12,7 @@ if [[ "${1:-}" != "--no-install" ]] && pgrep -f "^$DEST/Contents/MacOS/BloodType
     exit 1
 fi
 
-"$BLOOD" build bloodtype.main -o build/bloodtype
+"$BLOOD" build --opt 3 bloodtype.main -o build/bloodtype
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp build/bloodtype "$APP/Contents/MacOS/BloodType"

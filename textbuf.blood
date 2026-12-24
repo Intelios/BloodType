@@ -35,16 +35,24 @@ struct TextBuf {
     saved: Option<u64> = .Some(0)
     /// The next edit starts a new undo step.
     sealed: bool = true
+    /// Incremented on every content change, for search caching and UI memoization.
+    rev: u64 = 0
 }
 
 const UNDO_BYTES: u64 = 8_000_000
 
+/// Stop-nibble table matching any byte < 32 or >= 127 (control chars, DEL, or UTF-8 non-ASCII).
+const ASCII_CTRL_OR_NON_LO: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3]
+const ASCII_CTRL_OR_NON_HI: [u8; 16] = [1, 1, 0, 0, 0, 0, 0, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+
 fn line_starts(text: str) -> Vec<u64> {
-    let out: Vec<u64> = [0]
+    let bytes: [u8] = text
+    let n = bytes.len
+    let out: Vec<u64> = Vec.with_capacity(n / 48 + 2)
+    out.push(0)
     let from: u64 = 0
-    let n = text.len()
     while from < n {
-        let at = std.text.find_byte_in(text, from, n, '\n')
+        let at = std.bytes.find_byte(bytes, from, n, '\n')
         if at >= n { break }
         out.push(at + 1)
         from = at + 1
@@ -52,7 +60,10 @@ fn line_starts(text: str) -> Vec<u64> {
     out
 }
 
-fn TextBuf.of(text: str) -> TextBuf { TextBuf { text: text.clone(), lines: line_starts(text) } }
+fn TextBuf.of(move text: str) -> TextBuf {
+    let lines = line_starts(text)
+    TextBuf { text: move text, lines: move lines }
+}
 
 fn TextBuf.dirty(b: TextBuf) -> bool { b.saved != .Some(b.undo.len()) }
 
@@ -76,7 +87,8 @@ fn TextBuf.line_of(b: TextBuf, at: u64) -> u64 {
 fn TextBuf.line_end(b: TextBuf, i: u64) -> u64 {
     if i + 1 >= b.lines.len() { return b.text.len() }
     let end = b.lines[i + 1] - 1
-    if end > b.lines[i] && b.text.byte(end - 1) == '\r' { end - 1 } else { end }
+    let bytes: [u8] = b.text
+    if end > b.lines[i] && bytes[end - 1] == '\r' { end - 1 } else { end }
 }
 
 /// The nearest place at or before `at` where a caret can stand.
@@ -84,8 +96,21 @@ fn TextBuf.snap(b: TextBuf, at: u64) -> u64 {
     let line = b.line_of(std.num.min(at, b.text.len()))
     let end = b.line_end(line)
     let want = std.num.min(at, end)
+    let bytes: [u8] = b.text
     let i = b.lines[line]
     while i < want {
+        let stop = std.bytes.find_stop_nibble(bytes, i, want, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI)
+        if stop == want {
+            // Printable ASCII through `want`: safe unless `want` lands inside a combining sequence.
+            if want < end && bytes[want] >= 128 {
+                i = want - 1
+            } else {
+                return want
+            }
+        } else if stop > i {
+            // Stop one byte before a non-ASCII byte in case it is a combining mark on `stop - 1`.
+            i = if bytes[stop] >= 128 { stop - 1 } else { stop }
+        }
         let next = std.num.min(std.text.next_grapheme(b.text, i), end)
         if next > want { break }
         i = next
@@ -93,28 +118,70 @@ fn TextBuf.snap(b: TextBuf, at: u64) -> u64 {
     i
 }
 
+@overflow(wrap)
+priv fn shift_line_starts(mut lines: Vec<u64>, from_idx: u64, del: u64, ins: u64) {
+    let n = lines.len()
+    if from_idx >= n || del == ins { return }
+    let delta = ins - del
+    let sl: [u64] = lines.items.slice_mut(from_idx, n)
+    for elem in mut sl { elem = elem + delta }
+}
+
 /// Swaps `from..to` for `added`, without touching undo.
 fn TextBuf.splice(mut b: TextBuf, from: u64, to: u64, added: str) -> Change {
     let first = b.line_of(from)
     let last = b.line_of(to)
-    let next = std.text.with_capacity(b.text.len() - (to - from) + added.len())
-    next.push(b.text[0..from])
-    next.push(added)
-    next.push(b.text[to..b.text.len()])
-    let lines: Vec<u64> = Vec.with_capacity(b.lines.len() + 1)
-    for i in 0..first + 1 { lines.push(b.lines[i]) }
-    let fresh = line_starts(added)
-    for i in 1..fresh.len() { lines.push(from + fresh[i]) }
-    for i in last + 1..b.lines.len() { lines.push(b.lines[i] - (to - from) + added.len()) }
-    b.text = move next
-    b.lines = move lines
-    Change { line: first, gone: last - first + 1, came: fresh.len() }
+    let old_len = b.text.len()
+    let del = to - from
+    let ins = added.len()
+    if from == old_len && to == old_len {
+        b.text.push(added)
+    } else {
+        let next = std.text.with_capacity(old_len - del + ins)
+        next.push(b.text[0..from])
+        next.push(added)
+        next.push(b.text[to..old_len])
+        b.text = move next
+    }
+    let ab: [u8] = added
+    let first_nl = std.bytes.find_byte(ab, 0, ins, '\n')
+    let came: u64 = 1
+    if first_nl >= ins && first == last {
+        // Common path: editing within a single line without newlines — zero allocations.
+        shift_line_starts(mut b.lines, first + 1, del, ins)
+    } else {
+        let extra: Vec<u64> = []
+        let pos = first_nl
+        while pos < ins {
+            extra.push(from + pos + 1)
+            pos = std.bytes.find_byte(ab, pos + 1, ins, '\n')
+        }
+        came = 1 + extra.len()
+        let old_lines = b.lines.len()
+        let gone = last - first + 1
+        let tail_start = last + 1
+        let tail_len = old_lines - tail_start
+        let new_lines = old_lines - gone + came
+        if new_lines > old_lines {
+            b.lines.reserve(new_lines - old_lines)
+            for _ in 0..new_lines - old_lines { b.lines.push(0) }
+        }
+        let new_tail = first + came
+        if tail_len > 0 && new_tail != tail_start {
+            std.buf.copy_within<u64>(mut b.lines.items, new_tail, tail_start, tail_len)
+        }
+        if new_lines < old_lines { b.lines.truncate(new_lines) }
+        for i in 0..extra.len() { b.lines[first + 1 + i] = extra[i] }
+        shift_line_starts(mut b.lines, new_tail, del, ins)
+    }
+    b.rev += 1
+    Change { line: first, gone: last - first + 1, came }
 }
 
 /// Replaces `from..to` and records it, so undo brings back both the text and the caret.
 fn TextBuf.replace(mut b: TextBuf, from: u64, to: u64, added: str, caret: u64, anchor: u64, join: Join) -> Change {
     let removed = b.text[from..to].clone()
-    b.redo = []
+    b.redo.clear()
     if b.saved is .Some(n) && n > b.undo.len() { b.saved = .None }
     b.undo_bytes += removed.len() + added.len()
     let depth = b.undo.len()

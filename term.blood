@@ -4,6 +4,7 @@ namespace bloodtype
 /// The handle for talking to the shell worker from the window thread.
 struct Mux {
     shared: std.sync.Shared<std.sync.Mutex<Vec<MuxShared>>>
+    events_ready: std.sync.Shared<std.sync.Atomic<u32>>
     waker: std.sys.Waker
 }
 
@@ -81,20 +82,44 @@ fn App.sync_terms(mut app: App, mux: view Mux, now: u64) needs { Sys } {
     if app.m.focus != .Term && app.m.shown_doc() is .None { app.m.focus = .Term }
     if app.m.focus == .Term && app.m.shown_term() is .None && app.m.shown_doc() is .Some(_) { app.m.focus = .Editor }
     let a = areas(app.m)
+    let acts: Vec<ui.terminal.PaneAction> = []
     for p in 0..app.m.projects.len() {
         for t in 0..app.m.projects[p].terms.len() {
             let shown = p == app.m.active && t == app.m.projects[p].term && app.m.term_open
             let want = shown && app.m.win_focused && app.m.focus == .Term
-            let acts: Vec<ui.terminal.PaneAction> = []
-            if shown {
+            let need_resize = shown
+            let need_focus = app.m.projects[p].terms[t].pane.focused != want
+            if !need_resize && !need_focus { continue }
+            acts.clear()
+            if need_resize {
                 app.m.projects[p].terms[t].pane.handle_input(.Resize { width_pt: a.term.w, height_pt: a.term.h }, now, mut acts)
             }
-            if app.m.projects[p].terms[t].pane.focused != want {
+            if need_focus {
                 app.m.projects[p].terms[t].pane.handle_input(.Focus(want), now, mut acts)
             }
-            app.term_actions(mux, p, t, move acts, now, false)
+            if !acts.is_empty() {
+                let todo = std.mem.replace(mut acts, [])
+                app.term_actions(mux, p, t, move todo, now, false)
+            }
         }
     }
+}
+
+/// Compresses cold scrollback pages of a backgrounded terminal and releases freed pages to the OS.
+fn App.compress_hidden(mut app: App, p: u64, t: u64, now: u64, max_pages: u64) {
+    if p >= app.m.projects.len() || t >= app.m.projects[p].terms.len() { return }
+    let rep = app.m.projects[p].terms[t].pane.compress_now(max_pages)
+    if rep.has_more {
+        app.m.projects[p].terms[t].hidden_compress_at = now + 20_000_000
+    } else {
+        app.m.projects[p].terms[t].hidden_compress_at = 0
+        if rep.pages_compressed > 0 { let _ = std.mem.trim_heap() }
+    }
+}
+
+/// Compresses cold scrollback pages on whichever terminal is currently visible before hiding it.
+fn App.compress_shown(mut app: App, now: u64) {
+    if app.m.shown_term() is .Some(t) { app.compress_hidden(app.m.active, t, now, 64) }
 }
 
 /// The index of the terminal on screen in the active project.
@@ -149,13 +174,27 @@ fn App.report(mut app: App, problem: Option<str>) {
 
 /// Everything the shells produced since last time, whichever project they belong to.
 fn App.take_output(mut app: App, mux: view Mux, now: u64) needs { Sys } {
-    for ev in move mux_drain_events(mux.shared, mux.waker) {
+    let drained = mux_drain_events(mux.shared, mux.events_ready, mux.waker)
+    if drained.is_empty() { return }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    for ev in move drained {
         match move ev {
             .Output { mux_id, bytes } => {
                 if app.m.find_term(mux_id) is .Some((p, t)) {
-                    let acts: Vec<ui.terminal.PaneAction> = []
+                    acts.clear()
                     app.m.projects[p].terms[t].pane.feed_deferred(bytes.view_of(), now, mut acts)
-                    app.term_actions(mux, p, t, move acts, now, false)
+                    if !acts.is_empty() {
+                        let todo = std.mem.replace(mut acts, [])
+                        app.term_actions(mux, p, t, move todo, now, false)
+                    }
+                    let hidden = !app.m.term_open || p != app.m.active || t != app.m.projects[p].term
+                    if hidden {
+                        if app.m.projects[p].terms[t].pane.scrollback_stats().live_pages > 3 {
+                            app.compress_hidden(p, t, now, 16)
+                        } else {
+                            app.m.projects[p].terms[t].hidden_compress_at = now + ui.terminal.IDLE_COMPRESS_NS
+                        }
+                    }
                 }
             }
             .Exited { mux_id } => {

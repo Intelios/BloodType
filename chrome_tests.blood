@@ -31,3 +31,29 @@ test "tree lines are clickable where they are drawn, even when scrolled" {
     assert m.pending.len() == 1
     assert m.pending[0] == .TreeRow(103)
 }
+
+test "memoized panes refresh on state changes and stay clickable" {
+    let m = test_model(["/a", "/b"])
+    for i in 0..30 { m.projects[0].tree.push(Node { path: "/a/${i}", name: "f${i}.md", depth: 0, is_dir: false }) }
+    m.projects[0].docs.push(Doc.of("/a/f0.md", "# Title\nhello", .None))
+    let w = ui.Scene.open<Msg>(256, m.w, m.h)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_outline_with(m, mut sh, text, draw)
+    let _ = w.step_outline_with(m, mut sh, text, draw)
+    // Hovering without invalidation uses Scene's hover fast-path without triggering clicks.
+    let a = areas(m)
+    w.input_with(mut m, .Move { x: a.tree.x + 40.0, y: a.tree.y + TREE_ROW_H * 2.5 }, draw, on)
+    assert m.pending.is_empty()
+    // Editing the doc invalidates only the editor stamp and updates cleanly.
+    m.projects[0].docs[0].type_text("!")
+    w.invalidate()
+    let _ = w.step_outline_with(m, mut sh, text, draw)
+    // Switching theme and clicking project 1 still delivers the right message.
+    m.look = Look.light()
+    w.invalidate()
+    let _ = w.step_outline_with(m, mut sh, text, draw)
+    click(mut w, mut m, RAIL_W * 0.5, tile_y(m, 1) + TILE * 0.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .ShowProject(1)
+}

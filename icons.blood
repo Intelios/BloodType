@@ -6,17 +6,45 @@ const ICON_PT: f32 = 16.0
 /// Blood holds 256 images at most, and terminals may want some of them.
 const ICONS_MAX: u64 = 150
 
-/// Finds `key` in a table of "key, tab, value" lines kept in byte order.
-fn look_up(table: str, key: str) -> Option<str> {
+/// Keys for the 8 tiny macOS SF Symbols drawn as uploaded images so Blood's 4 MiB icon atlas stays unallocated.
+const SYM_X_12: str = "@sym:xmark:12"
+const SYM_X_16: str = "@sym:xmark:16"
+const SYM_PLUS_16: str = "@sym:plus:16"
+const SYM_PLUS_RAIL: str = "@sym:plus:14"
+const SYM_CHEV_DOWN: str = "@sym:chevron.down"
+const SYM_CHEV_RIGHT: str = "@sym:chevron.right"
+const SYM_TERM_ON: str = "@sym:terminal:on"
+const SYM_TERM_OFF: str = "@sym:terminal:off"
+
+/// Compares `a[a0..a1]` with `b` in unsigned byte order.
+@inline
+@overflow(wrap)
+priv fn cmp_bytes(a: [u8], a0: u64, a1: u64, b: [u8]) -> Ordering {
+    let al = a1 - a0
+    let bl = b.len
+    let n = std.num.min(al, bl)
+    for i in 0..n {
+        let x = a[a0 + i]
+        let y = b[i]
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    if al == bl { .Equal } else if al < bl { .Less } else { .Greater }
+}
+
+/// Finds `key` in a table of "key, tab, value" lines kept in byte order, returning `(from, to)`
+/// of the value slice in `table` with zero heap allocations.
+@overflow(wrap)
+fn look_up_span(table: str, key: [u8]) -> Option<(u64, u64)> {
+    let tb: [u8] = table
     let lo: u64 = 0
-    let hi = table.len()
+    let hi = tb.len
     while lo < hi {
-        let start = lo + (hi - lo) / 2
-        while start > lo && table.byte(start - 1) != '\n' { start -= 1 }
-        let tab = std.text.find_byte_in(table, start, hi, '\t')
-        let end = std.text.find_byte_in(table, start, hi, '\n')
-        match table[start..tab].cmp(key) {
-            .Equal => return .Some(table[tab + 1..end].clone())
+        let start = lo + ((hi - lo) >> 1)
+        while start > lo && tb[start - 1] != '\n' { start -= 1 }
+        let tab = std.bytes.find_byte(tb, start, hi, '\t')
+        let end = std.bytes.find_byte(tb, tab + 1, hi, '\n')
+        match cmp_bytes(tb, start, tab, key) {
+            .Equal => return .Some((tab + 1, end))
             .Less => lo = end + 1
             .Greater => hi = start
         }
@@ -24,32 +52,62 @@ fn look_up(table: str, key: str) -> Option<str> {
     .None
 }
 
-fn lower_name(name: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(name.len())
-    for i in 0..name.len() { out.push_byte(lower(name.byte(i))) }
-    out.into_str_lossy()
+priv fn has_upper(bytes: [u8]) -> bool {
+    for b in bytes { if b >= 'A' && b <= 'Z' { return true } }
+    false
 }
 
-fn file_icon(name: str) -> str {
-    let low = lower_name(name)
-    if look_up(ICON_NAMES, low) is .Some(icon) { return icon }
-    for i in 0..low.len() {
-        if low.byte(i) == '.' && look_up(ICON_ENDS, low[i + 1..low.len()]) is .Some(icon) { return icon }
+priv fn lower_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.reserve(bytes.len)
+    for b in bytes { out.push_byte(lower(b)) }
+}
+
+priv fn file_icon_bytes(low: [u8]) -> str {
+    if look_up_span(ICON_NAMES, low) is .Some((a, b)) { return ICON_NAMES[a..b].clone() }
+    let n = low.len
+    let i: u64 = 0
+    while i < n {
+        let dot = std.bytes.find_byte(low, i, n, '.')
+        if dot >= n { break }
+        if look_up_span(ICON_ENDS, low[dot + 1..n]) is .Some((a, b)) { return ICON_ENDS[a..b].clone() }
+        i = dot + 1
     }
     "file"
 }
 
-fn folder_icon(name: str, open: bool) -> str {
-    let low = lower_name(name)
-    let from: u64 = 0
-    let to = low.len()
-    while from < to && (low.byte(from) == '.' || low.byte(from) == '_' || low.byte(from) == '-') { from += 1 }
-    while to > from && low.byte(to - 1) == '_' { to -= 1 }
-    let base = look_up(ICON_FOLDERS, if from < to { low[from..to].clone() } else { low.clone() }) ?? "folder"
-    if open { "${base}-open" } else { base }
+fn file_icon(name: str) -> str {
+    let bytes: [u8] = name
+    if !has_upper(bytes) { return file_icon_bytes(bytes) }
+    let tmp = std.bytes.Bytes.with_capacity(bytes.len)
+    lower_into(bytes, mut tmp)
+    file_icon_bytes(tmp.view_of())
 }
 
-fn Node.icon(n: Node) -> str { if n.is_dir { folder_icon(n.name, n.open) } else { file_icon(n.name) } }
+priv fn folder_icon_bytes(low: [u8], open: bool) -> str {
+    let from: u64 = 0
+    let to = low.len
+    while from < to && (low[from] == '.' || low[from] == '_' || low[from] == '-') { from += 1 }
+    while to > from && low[to - 1] == '_' { to -= 1 }
+    let slice = if from < to { low[from..to] } else { low }
+    match look_up_span(ICON_FOLDERS, slice) {
+        .Some((a, b)) => if open { "${ICON_FOLDERS[a..b]}-open" } else { ICON_FOLDERS[a..b].clone() }
+        .None => if open { "folder-open" } else { "folder" }
+    }
+}
+
+fn folder_icon(name: str, open: bool) -> str {
+    let bytes: [u8] = name
+    if !has_upper(bytes) { return folder_icon_bytes(bytes, open) }
+    let tmp = std.bytes.Bytes.with_capacity(bytes.len)
+    lower_into(bytes, mut tmp)
+    folder_icon_bytes(tmp.view_of(), open)
+}
+
+fn Node.icon(n: Node) -> str {
+    if !n.icon_name.is_empty() { return n.icon_name.clone() }
+    if n.is_dir { folder_icon(n.name, n.open) } else { file_icon(n.name) }
+}
 
 /// The lines of the tree on screen: first, and one past the last.
 fn tree_rows(p: Project, h: f32) -> (u64, u64) {
@@ -57,34 +115,90 @@ fn tree_rows(p: Project, h: f32) -> (u64, u64) {
     (first, std.num.min(p.tree.len(), first + (h / TREE_ROW_H).to_u64() + 2))
 }
 
+priv fn App.ensure_icon_buf(mut app: App, need: u64) {
+    if std.buf.len(app.icon_buf) < need {
+        app.icon_buf = std.buf.filled<u8>(need, 0)
+    }
+}
+
+/// Uploads or replaces one tinted SF Symbol texture under `key`.
+priv fn App.upload_symbol(mut app: App, key: str, sym: str, box_pt: f32, pt: f64, weight: i32, rgb: u32) needs { Sys } {
+    let scale = app.m.metrics.scale_factor
+    let side = std.num.max(1, std.num.min(64, (box_pt * scale + 0.5).to_u64()))
+    let need = side * side * 4
+    app.ensure_icon_buf(need)
+    let made = provide { std.mem.Arena } {
+        try {
+            let into: [u8] = std.buf.slice_u8_mut(mut app.icon_buf, 0, need)
+            Shim.symbol(std.ffi.CStr.from_str(sym)?, mut into, side, pt, weight, rgb, scale.to_f64()) == 1
+        } catch { std.Malformed { .. } => false }
+    }
+    if !made { return }
+    let pixels = std.buf.slice_u8(app.icon_buf, 0, need)
+    let prev = app.m.icons.get(key) ?? ui.ImageId.none()
+    let id = if prev.is_none() { app.sh.upload_image(pixels, side, side) } else { app.sh.replace_image(prev, pixels, side, side) }
+    app.m.icons.insert(key.clone(), id)
+    app.m.icons_rev += 1
+}
+
+/// Uploads (or re-tints on light/dark change) the 8 chrome SF Symbols into tiny RGBA images.
+fn App.ready_symbols(mut app: App) needs { Sys } {
+    let muted: u32 = if app.m.look.dark { 0x9E9E9E } else { 0x58585A }
+    let text: u32 = if app.m.look.dark { 0xDDDDDD } else { 0x242529 }
+    app.upload_symbol(SYM_X_12, "xmark", 12.0, 9.0, 0, muted)
+    app.upload_symbol(SYM_X_16, "xmark", 16.0, 12.0, 0, muted)
+    app.upload_symbol(SYM_PLUS_16, "plus", 16.0, 12.0, 0, muted)
+    app.upload_symbol(SYM_PLUS_RAIL, "plus", 16.0, 14.0, 0, muted)
+    app.upload_symbol(SYM_CHEV_DOWN, "chevron.down", 12.0, 9.0, 1, muted)
+    app.upload_symbol(SYM_CHEV_RIGHT, "chevron.right", 12.0, 9.0, 1, muted)
+    app.upload_symbol(SYM_TERM_ON, "terminal", 15.0, 12.0, 0, text)
+    app.upload_symbol(SYM_TERM_OFF, "terminal", 15.0, 12.0, 0, muted)
+    app.symbols_dark = .Some(app.m.look.dark)
+}
+
 /// Draws and uploads icon `name` unless it is already there. A missing one is remembered as blank.
 fn App.need_icon(mut app: App, name: str) needs { Sys } {
     if app.m.icons.contains(name) { return }
-    let side = (ICON_PT * app.m.metrics.scale_factor + 0.5).to_u64()
-    let pixels = std.buf.filled<u8>(side * side * 4, 0)
+    let side = std.num.max(1, (ICON_PT * app.m.metrics.scale_factor + 0.5).to_u64())
+    let need = side * side * 4
+    app.ensure_icon_buf(need)
     let made = provide { std.mem.Arena } {
         try {
-            let into: [u8] = std.buf.slice_u8_mut(mut pixels, 0, side * side * 4)
+            let into: [u8] = std.buf.slice_u8_mut(mut app.icon_buf, 0, need)
             Shim.icon(std.ffi.CStr.from_str(name)?, mut into, side) == 1
         } catch { std.Malformed { .. } => false }
     }
-    let id = if made { app.sh.upload_image(std.buf.slice_u8(pixels, 0, side * side * 4), side, side) } else { ui.ImageId.none() }
+    let id = if made { app.sh.upload_image(std.buf.slice_u8(app.icon_buf, 0, need), side, side) } else { ui.ImageId.none() }
     app.m.icons.insert(name.clone(), id)
+    app.m.icons_rev += 1
 }
 
-/// Makes sure every icon the next frame shows is ready.
+/// Makes sure every icon the next frame shows is ready. Skips work completely when nothing
+/// affecting visible icons has changed since the last frame.
 fn App.ready_icons(mut app: App) needs { Sys } {
+    if app.symbols_dark != .Some(app.m.look.dark) { app.ready_symbols() }
+    if !app.icons_dirty { return }
+    app.icons_dirty = false
     if !app.m.has_project() { return }
     let p = app.m.active
     let want: Vec<str> = []
     if app.m.left_open {
         let (first, last) = tree_rows(app.m.projects[p], areas(app.m).tree.h)
-        for i in first..last { want.push(app.m.projects[p].tree[i].icon()) }
+        for i in first..last {
+            let nm = app.m.projects[p].tree[i].icon()
+            if !app.m.icons.contains(nm) { want.push(move nm) }
+        }
     }
-    for d in app.m.projects[p].docs { want.push(file_icon(d.name)) }
-    if app.m.icons.len() > ICONS_MAX {
+    for d in app.m.projects[p].docs {
+        if !app.m.icons.contains(d.icon) { want.push(d.icon.clone()) }
+    }
+    if want.is_empty() { return }
+    if app.m.icons.len() + want.len() > ICONS_MAX {
         for id in app.m.icons.values() { app.sh.release_image(id) }
         app.m.icons = Map.new()
+        app.symbols_dark = .None
+        app.m.icons_rev += 1
+        app.ready_symbols()
     }
     for name in want { app.need_icon(name) }
 }
@@ -93,4 +207,10 @@ fn draw_icon(m: Model, mut v: ui.View<Msg>, name: str) {
     let size = ui.Size { w: ICON_PT, h: ICON_PT }
     let id = m.icons.get(name) ?? ui.ImageId.none()
     if id.is_none() { v.spacer("icon", .Fixed { pt: ICON_PT }, .Fixed { pt: ICON_PT }) } else { v.image("icon", size, id) }
+}
+
+fn draw_symbol(m: Model, mut v: ui.View<Msg>, key: str, sym_key: str, box_pt: f32) {
+    let id = m.icons.get(sym_key) ?? ui.ImageId.none()
+    if id.is_none() { v.spacer(key, .Fixed { pt: box_pt }, .Fixed { pt: box_pt }) }
+    else { v.image(key, ui.Size { w: box_pt, h: box_pt }, id) }
 }

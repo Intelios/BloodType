@@ -4,29 +4,221 @@ namespace bloodtype
 /// Room for the window buttons, which reach past the project strip into the next bar.
 const LIGHTS_W: f32 = 26.0
 
+@inline
+@overflow(wrap)
+priv fn mix_u64(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9E37_79B9_7F4A_7C15
+    v ^ (v >> 31)
+}
+
+@inline
+@overflow(wrap)
+priv fn mix_str(h: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let out = mix_u64(h, bytes.len)
+    for b in bytes { out = (out ^ b.to_u64()) * 0x0100_0000_01B3 }
+    out
+}
+
+@inline
+priv fn mix_f32(h: u64, x: f32) -> u64 { mix_u64(h, x.to_bits().to_u64()) }
+
+@inline
+priv fn mix_bool(h: u64, b: bool) -> u64 { mix_u64(h, if b { 1 } else { 0 }) }
+
+priv fn rail_stamp(m: Model) -> u64 {
+    let h: u64 = 0x517C_C1B7_2722_0A95
+    h = mix_bool(h, m.look.dark)
+    h = mix_f32(h, m.h)
+    h = mix_f32(h, m.rail_y)
+    h = mix_u64(h, m.active)
+    h = mix_u64(h, m.icons_rev)
+    h = mix_u64(h, m.projects.len())
+    for p in m.projects {
+        h = mix_u64(h, p.color)
+        h = mix_str(h, p.name)
+        h = mix_str(h, p.initials)
+    }
+    h
+}
+
+priv fn left_stamp(m: Model, a: Areas) -> u64 {
+    let h: u64 = 0x243F_6A88_85A3_08D3
+    h = mix_bool(h, m.look.dark)
+    h = mix_f32(h, a.left.w)
+    h = mix_f32(h, a.tree.h)
+    h = mix_u64(h, m.icons_rev)
+    if !m.has_project() { return mix_u64(h, 0) }
+    let p = m.projects[m.active]
+    h = mix_u64(h, m.active + 1)
+    h = mix_str(h, p.name)
+    h = mix_u64(h, p.tree_rev)
+    h = mix_u64(h, p.tree.len())
+    h = mix_f32(h, p.tree_y)
+    h = mix_str(h, p.selected)
+    let (first, last) = tree_rows(p, a.tree.h)
+    h = mix_u64(h, first)
+    h = mix_u64(h, last)
+    for i in first..last {
+        let n = p.tree[i]
+        h = mix_u64(h, n.depth)
+        h = mix_bool(h, n.is_dir)
+        h = mix_bool(h, n.open)
+        h = mix_u64(h, n.path.len())
+    }
+    h
+}
+
+priv fn focus_bits(f: Focus) -> u64 {
+    match f { .Term => 1, .Editor => 2, .Find => 3 }
+}
+
+priv fn editor_stamp(m: Model, a: Areas) -> u64 {
+    let h: u64 = 0xB7E1_5162_8AED_2A6A
+    h = mix_bool(h, m.look.dark)
+    h = mix_bool(h, m.left_open)
+    h = mix_f32(h, a.editor.w)
+    h = mix_f32(h, a.editor.h)
+    h = mix_u64(h, m.icons_rev)
+    h = mix_u64(h, focus_bits(m.focus))
+    h = mix_bool(h, m.win_focused)
+    match m.find {
+        .None => h = mix_u64(h, 0)
+        .Some(q) => { h = mix_u64(h, 1); h = mix_str(h, q) }
+    }
+    h = mix_str(h, m.preedit)
+    if !m.has_project() { return mix_u64(h, 0) }
+    let p = m.projects[m.active]
+    h = mix_u64(h, m.active + 1)
+    h = mix_u64(h, p.doc)
+    h = mix_u64(h, p.docs.len())
+    for d in p.docs {
+        h = mix_str(h, d.name)
+        h = mix_bool(h, d.buf.dirty())
+        h = mix_str(h, d.icon)
+    }
+    if m.shown_doc() is .Some(i) {
+        let d = p.docs[i]
+        h = mix_u64(h, d.buf.rev)
+        h = mix_u64(h, d.caret)
+        h = mix_u64(h, d.anchor)
+        h = mix_f32(h, d.y)
+        h = mix_u64(h, d.layout.cols)
+        h = mix_u64(h, d.layout.total)
+        h = mix_bool(h, d.conflict)
+        h = mix_bool(h, d.md)
+        h = mix_bool(h, d.find_valid)
+        h = mix_u64(h, d.find_rev)
+        h = mix_u64(h, d.find_hits.len())
+    }
+    h
+}
+
+priv fn term_stamp(m: Model, a: Areas) -> u64 {
+    let h: u64 = 0x6A09_E667_F3BC_C908
+    h = mix_bool(h, m.look.dark)
+    h = mix_f32(h, a.term.w)
+    h = mix_f32(h, a.term.h)
+    h = mix_u64(h, m.icons_rev)
+    if !m.has_project() { return mix_u64(h, 0) }
+    let p = m.projects[m.active]
+    h = mix_u64(h, m.active + 1)
+    h = mix_u64(h, p.term)
+    h = mix_u64(h, p.terms.len())
+    for t in p.terms {
+        h = mix_u64(h, t.id)
+        h = mix_str(h, t.title)
+    }
+    if p.term < p.terms.len() {
+        let pane = p.terms[p.term].pane
+        h = mix_u64(h, pane.snap.generation)
+        h = mix_u64(h, pane.snap.size.rows)
+        h = mix_u64(h, pane.snap.size.cols)
+        h = mix_u64(h, pane.snap.scroll.viewport_offset)
+        h = mix_u64(h, pane.snap.scroll.scrollback_len)
+        h = mix_bool(h, pane.focused)
+        h = mix_bool(h, pane.cursor_blink_on)
+        h = mix_bool(h, pane.snap_reverse_video)
+        h = mix_f32(h, pane.bg_alpha)
+        h = mix_f32(h, pane.dim_alpha)
+        h = mix_u64(h, pane.media.draws.len())
+        h = mix_u64(h, pane.media.glyph_entries.len())
+        h = mix_u64(h, pane.media_cache.len())
+        h = mix_u64(h, pane.media_cache.fallback_revision())
+        match pane.snap.cursor {
+            .Visible { row, col, .. } => { h = mix_u64(h, 1); h = mix_u64(h, row); h = mix_u64(h, col) }
+            .ScrolledAway => h = mix_u64(h, 2)
+            .Hidden => h = mix_u64(h, 3)
+        }
+        match pane.selection {
+            .None => h = mix_u64(h, 0)
+            .Some(sel) => {
+                h = mix_u64(h, 1)
+                h = mix_u64(h, sel.anchor.abs_row)
+                h = mix_u64(h, sel.anchor.col)
+                h = mix_u64(h, sel.focus.abs_row)
+                h = mix_u64(h, sel.focus.col)
+            }
+        }
+        match pane.hover {
+            .None => h = mix_u64(h, 0)
+            .Some(hv) => {
+                h = mix_u64(h, 1)
+                h = mix_u64(h, hv.row)
+                h = mix_u64(h, hv.start_col)
+                h = mix_u64(h, hv.end_col)
+            }
+        }
+        match pane.overlay {
+            .None => h = mix_u64(h, 0)
+            .Find(fb) => {
+                h = mix_u64(h, 1)
+                h = mix_str(h, fb.query)
+                h = mix_u64(h, fb.matches.len())
+                h = mix_u64(h, fb.active)
+                h = mix_bool(h, fb.case_sensitive)
+            }
+            .SafePaste(sp) => {
+                h = mix_u64(h, 2)
+                h = mix_u64(h, sp.line_count)
+                h = mix_bool(h, sp.presented)
+            }
+        }
+        match pane.ime {
+            .Inactive => h = mix_u64(h, 0)
+            .Preedit { text, cursor } => {
+                h = mix_u64(h, 1)
+                h = mix_str(h, text)
+                h = mix_u64(h, cursor)
+            }
+        }
+    }
+    h
+}
+
 fn text_style(mut v: ui.View<Msg>, c: ui.Color, pt: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style { color: .Some(c), font: ui.Font.sized(pt, face), text_trim: .Cap })
 }
 
 /// A small x that only shows while the pointer is over the row it sits in.
-fn close_button(mut v: ui.View<Msg>, look: Look, label: str, msg: Msg) {
+fn close_button(m: Model, mut v: ui.View<Msg>, label: str, msg: Msg) {
     let st = v.style(ui.Style {
-        radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.selected)
+        radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.selected)
         opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true
     })
     v.row("close", ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(msg)
         v.describe(0, label)
-        v.system_symbol("x", "xmark", 12.0, 9.0, 0, .Color(look.muted))
+        draw_symbol(m, mut v, "x", SYM_X_12, 12.0)
     }
 }
 
-fn icon_button(mut v: ui.View<Msg>, look: Look, key: str, symbol: str, label: str, msg: Msg) {
-    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(look.hover) })
+fn icon_button(m: Model, mut v: ui.View<Msg>, key: str, sym_key: str, label: str, msg: Msg) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
     v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(msg)
         v.describe(0, label)
-        v.system_symbol("icon", symbol, 16.0, 12.0, 0, .Color(look.muted))
+        draw_symbol(m, mut v, "icon", sym_key, 16.0)
     }
 }
 
@@ -75,7 +267,7 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
                 v.on_click(.TreeRow(i))
                 v.describe(if n.path == p.selected { ui.SELECTED } else { 0 }, n.name)
                 if n.is_dir {
-                    v.system_symbol("arrow", if n.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, 1, .Color(m.look.muted))
+                    draw_symbol(m, mut v, "arrow", if n.open { SYM_CHEV_DOWN } else { SYM_CHEV_RIGHT }, 12.0)
                 } else {
                     v.spacer("arrow", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
                 }
@@ -95,8 +287,8 @@ fn draw_left(m: Model, a: Areas, mut v: ui.View<Msg>) {
             bar_line(m, mut v, a.left.w)
             if m.has_project() {
                 v.text_box("project", m.projects[m.active].name, .Fill, .Hug, title)
-                icon_button(mut v, m.look, "new_file", "plus", "New file", .NewFile)
-                icon_button(mut v, m.look, "close_project", "xmark", "Close project", .CloseProject(m.active))
+                icon_button(m, mut v, "new_file", SYM_PLUS_16, "New file", .NewFile)
+                icon_button(m, mut v, "close_project", SYM_X_16, "Close project", .CloseProject(m.active))
             }
         }
         v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
@@ -133,14 +325,14 @@ fn draw_term_tabs(m: Model, mut v: ui.View<Msg>) {
         v.row_ix(p.terms[i].id, tab_box(mut v, m.look, shown)) { mut v =>
             v.on_click(.ShowTerm(i))
             v.describe(if shown { ui.SELECTED } else { 0 }, p.terms[i].title)
-            v.system_symbol("icon", "terminal", 15.0, 12.0, 0, .Color(if shown { m.look.text } else { m.look.muted }))
+            draw_symbol(m, mut v, "icon", if shown { SYM_TERM_ON } else { SYM_TERM_OFF }, 15.0)
             v.text_box("title", p.terms[i].title, .Fill, .Hug, if shown { on_text } else { off_text })
-            close_button(mut v, m.look, "Close terminal", .CloseTerm(i))
+            close_button(m, mut v, "Close terminal", .CloseTerm(i))
         }
         rule(mut v, m.look, "edge${p.terms[i].id}")
     }
     v.spacer("gap", .Fixed { pt: 5.0 }, .Fixed { pt: 1.0 })
-    icon_button(mut v, m.look, "new_term", "plus", "New terminal", .NewTerm)
+    icon_button(m, mut v, "new_term", SYM_PLUS_16, "New terminal", .NewTerm)
 }
 
 fn hint_text(m: Model, mut v: ui.View<Msg>, text: str) {
@@ -186,15 +378,15 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(m.look.bg), clip_children: true })
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.row("main", ui.Box.fill()) { mut v =>
-            draw_rail(m, mut v)
+            v.memo("rail", rail_stamp(m)) { mut v => draw_rail(m, mut v) }
             if m.left_open {
-                draw_left(m, a, mut v)
+                v.memo("left", left_stamp(m, a)) { mut v => draw_left(m, a, mut v) }
                 rule(mut v, m.look, "div_left")
             }
-            draw_editor(m, a, mut v)
+            v.memo("editor", editor_stamp(m, a)) { mut v => draw_editor(m, a, mut v) }
             if m.term_open {
                 rule(mut v, m.look, "div_term")
-                draw_term(m, a, mut v)
+                v.memo("term", term_stamp(m, a)) { mut v => draw_term(m, a, mut v) }
             }
         }
         if m.hover is .Some(i) && i < m.projects.len() { draw_tile_name(m, i, mut v) }

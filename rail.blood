@@ -111,7 +111,7 @@ fn draw_tile(m: Model, i: u64, mut v: ui.View<Msg>) {
         v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
             v.on_click(.ShowProject(i))
             v.describe(if on { ui.SELECTED } else { 0 }, p.name)
-            v.text("initials", initials(p.name), text)
+            v.text("initials", if p.initials.is_empty() { initials(p.name) } else { p.initials.clone() }, text)
         }
     }
 }
@@ -122,7 +122,7 @@ fn draw_add(m: Model, mut v: ui.View<Msg>) {
         v.row("add", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
             v.on_click(.AddProject)
             v.describe(0, "Add project")
-            v.system_symbol("icon", "plus", 16.0, 14.0, 0, .Color(m.look.muted))
+            draw_symbol(m, mut v, "icon", SYM_PLUS_RAIL, 16.0)
         }
     }
 }

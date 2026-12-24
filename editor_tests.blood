@@ -1,11 +1,7 @@
 /// The editor without a window: movement, editing, reloading and saving.
 namespace bloodtype
 
-fn doc(text: str, cols: u64) -> Doc {
-    let d = Doc.of("/p/x.md", text, .None)
-    d.layout = Layout.of(d.buf, cols)
-    d
-}
+fn doc(text: str, cols: u64) -> Doc { Doc.of("/p/x.md", text.clone(), .None, cols) }
 
 fn assert_caret(d: Doc) {
     assert stands(d.buf, d.caret)
@@ -202,4 +198,19 @@ test "clicks land on the right letter beside the line numbers" {
     assert d.hit(cell, 4.0, second) == 6
     assert doc("\n".repeat(998), 80).digits() == 3
     assert doc("\n".repeat(999), 80).digits() == 4
+}
+
+test "cached find stays accurate across edits and lazy layout fits on first show" {
+    let d = Doc.of("/p/lazy.md", "alpha beta\nAlpha gamma\nBETA alpha", .None, 0)
+    assert d.layout.cols == 0
+    d.fit(ui.terminal.CellMetrics.default_mono(), 600.0, 400.0)
+    assert d.layout.cols >= 8
+    assert d.layout.total >= 3
+    d.find("alpha", .Here)
+    assert d.find_hits.len() == 3
+    assert d.selection() == (0, 5)
+    d.type_text("omega")
+    d.find("alpha", .Here)
+    assert d.find_hits.len() == 2
+    assert d.selection() == (11, 16)
 }

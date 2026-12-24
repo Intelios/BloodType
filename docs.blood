@@ -12,15 +12,16 @@ fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
 }
 
 /// Reads a text file, or says why it can't be shown.
-fn read_doc(path: str) -> Result<Doc, str> needs { std.sys.Fs } {
+fn read_doc(path: str, cols: u64 = 80) -> Result<Doc, str> needs { std.sys.Fs } {
     let stamp = stamp_of(path)
     if stamp is .Some(st) && st.len > FILE_MAX { return .Err("${base_name(path)} is too big to edit here") }
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.Malformed { .. } => return .Err("${base_name(path)} isn't a text file")
         err => return .Err("Can't open ${base_name(path)}: ${err}")
     }
-    if text.contains("\0") { return .Err("${base_name(path)} isn't a text file") }
-    .Ok(Doc.of(path, text, stamp))
+    let bytes: [u8] = text
+    if std.bytes.find_byte(bytes, 0, bytes.len, 0) < bytes.len { return .Err("${base_name(path)} isn't a text file") }
+    .Ok(Doc.of(path, move text, stamp, cols))
 }
 
 /// Writes the file, following links so a link stays a link.
@@ -86,7 +87,7 @@ fn Doc.keep_mine(mut d: Doc) needs { std.sys.Fs } {
 }
 
 /// Shows a file, opening it if needed. `preview` files give way to the next one opened.
-fn Project.open_file(mut p: Project, path: str, preview: bool) -> Option<str> needs { std.sys.Fs } {
+fn Project.open_file(mut p: Project, path: str, preview: bool, cols: u64 = 80) -> Option<str> needs { std.sys.Fs } {
     for i in 0..p.docs.len() {
         if p.docs[i].path == path {
             // Clicking a file that is already showing means it is wanted.
@@ -95,7 +96,7 @@ fn Project.open_file(mut p: Project, path: str, preview: bool) -> Option<str> ne
             return .None
         }
     }
-    let d = match read_doc(path) { .Ok(d) => move d, .Err(why) => return .Some(why) }
+    let d = match read_doc(path, cols) { .Ok(d) => move d, .Err(why) => return .Some(why) }
     d.preview = preview
     for i in 0..p.docs.len() {
         if p.docs[i].preview && !p.docs[i].buf.dirty() {

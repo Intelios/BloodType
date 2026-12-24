@@ -12,6 +12,7 @@ struct Stamp { modified_ns: i64, len: u64, inode: u64 }
 struct Doc {
     path: str
     name: str
+    icon: str
     md: bool
     buf: TextBuf
     layout: Layout
@@ -32,13 +33,23 @@ struct Doc {
     reveal: bool = false
     /// The line break this file uses.
     eol: str = "\n"
+    /// Cached matches for `find_query` at `find_rev`, so Find doesn't rescan the whole file per frame.
+    find_query: str = ""
+    find_rev: u64 = 0
+    find_valid: bool = false
+    find_hits: Vec<u64> = []
 }
 
-fn Doc.of(path: str, text: str, stamp: Option<Stamp>) -> Doc {
-    let buf = TextBuf.of(text)
-    let layout = Layout.of(buf, 80)
+fn Doc.of(path: str, move text: str, stamp: Option<Stamp>, cols: u64 = 80) -> Doc {
+    let buf = TextBuf.of(move text)
+    let layout = if cols > 0 { Layout.of(buf, cols) } else { Layout {} }
     let windows = buf.lines.len() > 1 && buf.line_end(0) + 2 == buf.lines[1]
-    Doc { path: path.clone(), name: base_name(path), md: is_markdown(path), buf: move buf, layout: move layout, stamp, eol: if windows { "\r\n" } else { "\n" } }
+    let name = base_name(path)
+    let icon = file_icon(name)
+    Doc {
+        path: path.clone(), name: move name, icon: move icon, md: is_markdown(path)
+        buf: move buf, layout: move layout, stamp, eol: if windows { "\r\n" } else { "\n" }
+    }
 }
 
 fn Doc.selection(d: Doc) -> (u64, u64) { (std.num.min(d.caret, d.anchor), std.num.max(d.caret, d.anchor)) }
@@ -299,42 +310,60 @@ fn Doc.height(d: Doc, cell_h: f32) -> f32 { d.layout.total.to_f32() * cell_h + E
 fn Doc.fit(mut d: Doc, cell: ui.terminal.CellMetrics, w: f32, h: f32) {
     let cols = std.num.max(8, std.f32.max(0.0, (w - d.text_x(cell.cell_w) - EDIT_PAD_X) / cell.cell_w).to_u64())
     if cols != d.layout.cols {
-        // Keep the same line at the top while the width changes.
-        let (line, first) = d.layout.line_at((d.y / cell.cell_h).to_u64())
-        let within = d.y - first.to_f32() * cell.cell_h
-        d.layout = Layout.of(d.buf, cols)
-        if d.y > 0.0 { d.y = d.layout.row_of(line).to_f32() * cell.cell_h + std.f32.min(within, cell.cell_h) }
+        if d.layout.cols == 0 {
+            d.layout = Layout.of(d.buf, cols)
+        } else {
+            // Keep the same line at the top while the width changes.
+            let (line, first) = d.layout.line_at((d.y / cell.cell_h).to_u64())
+            let within = d.y - first.to_f32() * cell.cell_h
+            d.layout = Layout.of(d.buf, cols)
+            if d.y > 0.0 { d.y = d.layout.row_of(line).to_f32() * cell.cell_h + std.f32.min(within, cell.cell_h) }
+        }
     }
     if d.reveal {
         d.reveal = false
         let (row, _) = d.place(d.caret)
         let top = row.to_f32() * cell.cell_h
         if top < d.y { d.y = top }
-        if top + cell.cell_h + EDIT_PAD_Y * 2.0 > d.y + h { d.y = top + cell.cell_h + EDIT_PAD_Y * 2.0 - h }
+        if top + cell_h_pad(cell) > d.y + h { d.y = top + cell_h_pad(cell) - h }
     }
     d.y = clamp_scroll(d.y, d.height(cell.cell_h), h)
 }
 
+priv fn cell_h_pad(cell: ui.terminal.CellMetrics) -> f32 { cell.cell_h + EDIT_PAD_Y * 2.0 }
+
 /// The next place `what` appears at or after `from`, ignoring the case of plain letters.
 fn find_text(s: str, what: str, from: u64) -> Option<u64> {
-    let n = what.len()
-    if n == 0 || n > s.len() { return .None }
-    let first = lower(what.byte(0))
-    for at in from..s.len() - n + 1 {
-        if lower(s.byte(at)) != first { continue }
-        let k: u64 = 1
-        while k < n && lower(s.byte(at + k)) == lower(what.byte(k)) { k += 1 }
-        if k == n { return .Some(at) }
-    }
-    .None
+    if what.is_empty() { return .None }
+    try { .Some(std.text.find_fold_from(s, what, from)?) } catch { NotFound => .None }
 }
 
 /// Every place `what` appears, without overlaps.
+fn find_all_into(s: str, what: str, mut out: Vec<u64>) {
+    out.clear()
+    let step = what.len()
+    if step == 0 || step > s.len() { return }
+    let from: u64 = 0
+    while true {
+        let hit = try { std.text.find_fold_from(s, what, from)? } catch { NotFound => break }
+        out.push(hit)
+        from = hit + step
+    }
+}
+
 fn find_all(s: str, what: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    let from: u64 = 0
-    while find_text(s, what, from) is .Some(at) { out.push(at); from = at + what.len() }
+    find_all_into(s, what, mut out)
     out
+}
+
+/// Keeps `d.find_hits` in sync with `what` and the current text revision.
+fn Doc.sync_find(mut d: Doc, what: str) {
+    if d.find_valid && d.find_rev == d.buf.rev && d.find_query == what { return }
+    d.find_query = what.clone()
+    d.find_rev = d.buf.rev
+    d.find_valid = true
+    find_all_into(d.buf.text, what, mut d.find_hits)
 }
 
 /// Which match to go to. `Here` accepts the one already selected.
@@ -343,14 +372,27 @@ enum Seek { Here, Next, Back }
 
 /// Selects a match, going round at the ends.
 fn Doc.find(mut d: Doc, what: str, seek: Seek) {
-    let all = find_all(d.buf.text, what)
-    if all.is_empty() { return }
+    d.sync_find(what)
+    if d.find_hits.is_empty() { return }
+    let n = d.find_hits.len()
     let (from, to) = d.selection()
-    let pick = if seek == .Back { all[all.len() - 1] } else { all[0] }
-    if seek == .Back {
-        for at in all { if at < from { pick = at } }
+    let pick: u64 = if seek == .Back {
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if d.find_hits[mid] < from { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { d.find_hits[lo - 1] } else { d.find_hits[n - 1] }
     } else {
-        for at in all { if at >= (if seek == .Here { from } else { to }) { pick = at; break } }
+        let target = if seek == .Here { from } else { to }
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if d.find_hits[mid] < target { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < n { d.find_hits[lo] } else { d.find_hits[0] }
     }
     d.anchor = pick
     d.caret = pick + what.len()

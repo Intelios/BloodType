@@ -28,17 +28,16 @@ fn is_emoji(g: str) -> bool {
 
 /// Draws `from..to` starting in column `col`, and returns the column after it. Plain letters go
 /// out in one run; anything else is placed on its own so it can't push the rest off the grid.
-fn draw_run(m: Model, left: f32, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, from: u64, to: u64, start: u64, y: f32, color: ui.Color, face: u8) -> u64 {
+fn draw_run(m: Model, left: f32, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: str, bytes: [u8], from: u64, to: u64, start: u64, y: f32, color: ui.Color, face: u8) -> u64 {
     let cw = m.metrics.cell_w
     let ch = m.metrics.cell_h
     let font = ui.Font.sized(FONT_PT, face)
     let col = start
     let at = from
     while at < to {
-        let end = at
-        while end < to && s.byte(end) >= 32 && s.byte(end) < 127 { end += 1 }
+        let stop = std.bytes.find_stop_nibble(bytes, at, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI)
         // A letter followed by an accent mark is one character: leave it for the next step.
-        if end < to && end > at && s.byte(end) >= 128 { end -= 1 }
+        let end = if stop < to && stop > at && bytes[stop] >= 128 { stop - 1 } else { stop }
         if end > at {
             let _ = v.paint_text(s[at..end], ui.PaintText {
                 at: ui.Rect.new(left + col.to_f32() * cw, y, (end - at + 2).to_f32() * cw, ch), color, font
@@ -49,7 +48,7 @@ fn draw_run(m: Model, left: f32, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: 
         }
         let c = cell_at(s, at, to, col)
         let x = left + col.to_f32() * cw
-        if s.byte(at) >= 32 {
+        if bytes[at] >= 32 {
             let g = s[at..c.end]
             if c.width == 2 && is_emoji(g) { emoji.push(Emoji { x, y, w: cw * 2.0, text: g.clone() }) }
             else { let _ = v.paint_text(g, ui.PaintText { at: ui.Rect.new(x, y, (c.width + 1).to_f32() * cw, ch), color, font }) }
@@ -58,6 +57,17 @@ fn draw_run(m: Model, left: f32, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>, s: 
         at = c.end
     }
     col
+}
+
+/// First index in sorted `hits` with `hits[idx] >= target`.
+priv fn lower_bound(hits: [u64], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = hits.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if hits[mid] < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
 }
 
 /// Colours `lo..hi` of the row `from..to`, wherever they overlap.
@@ -71,21 +81,26 @@ fn mark(m: Model, left: f32, mut v: ui.View<Msg>, s: str, from: u64, to: u64, lo
 }
 
 /// Paints the rows on screen, and nothing else.
-fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
+fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
     let s = d.buf.text
+    let bytes: [u8] = s
     let ch = m.metrics.cell_h
     let cw = m.metrics.cell_w
     let left = d.text_x(cw)
+    let digits_plus = d.digits() + 1
     // The line the caret is on stands out only while the keyboard is here.
     let current = if m.focus == .Editor && m.win_focused { d.buf.line_of(d.caret) } else { d.buf.lines.len() }
     let clip = v.style(ui.Style { clip_children: true })
     let (lo, hi) = d.selection()
     let query = m.find ?? ""
+    let qlen = query.len()
+    let use_cached_hits = !query.is_empty() && d.find_valid && d.find_rev == d.buf.rev && d.find_query == query
     let spans: Vec<Span> = []
     let starts: Vec<u64> = []
     let emoji: Vec<Emoji> = []
     let top = std.f32.max(0.0, (d.y - EDIT_PAD_Y) / ch).to_u64()
     let (line, row) = d.layout.line_at(top)
+    let mono_font = ui.Font.sized(FONT_PT, ui.FACE_MONO)
     v.stack("text", ui.Box { h: .Fill, style: clip }) { mut v =>
         while line < d.buf.lines.len() {
             let y0 = EDIT_PAD_Y + row.to_f32() * ch - d.y
@@ -98,37 +113,57 @@ fn draw_text(m: Model, d: Doc, h: f32, mut v: ui.View<Msg>) {
                 if end > from { spans.push(Span { from, to: end, ink: .Text }) }
             }
             if line == current && lo == hi {
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, areas(m).editor.w, starts.len().to_f32() * ch), fill: m.look.line })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y0, editor_w, starts.len().to_f32() * ch), fill: m.look.line })
             }
             let number = "${line + 1}"
             let _ = v.paint_text(number, ui.PaintText {
-                at: ui.Rect.new((d.digits() + 1 - number.len()).to_f32() * cw, y0, (number.len() + 2).to_f32() * cw, ch)
-                color: if line == current { m.look.text } else { m.look.faint }, font: ui.Font.sized(FONT_PT, ui.FACE_MONO)
+                at: ui.Rect.new((digits_plus - number.len()).to_f32() * cw, y0, (number.len() + 2).to_f32() * cw, ch)
+                color: if line == current { m.look.text } else { m.look.faint }, font: mono_font
             })
+            let sp_idx: u64 = 0
+            let sp_len = spans.len()
             for k in 0..starts.len() {
                 let a = starts[k]
                 let b = if k + 1 < starts.len() { starts[k + 1] } else { end }
                 let y = y0 + k.to_f32() * ch
                 if y + ch < 0.0 || y > h { continue }
-                if !query.is_empty() {
-                    // Start early enough to catch a match that began on the row above.
-                    let at = s.floor_char_boundary(std.num.max(from, a.saturating_sub(query.len())))
-                    while find_text(s[0..end], query, at) is .Some(hit) {
-                        if hit >= b { break }
-                        mark(m, left, mut v, s, a, b, hit, hit + query.len(), y, m.look.found, 0.0)
-                        at = hit + query.len()
+                if qlen > 0 {
+                    if use_cached_hits {
+                        let hits: [u64] = d.find_hits.view_of()
+                        let min_start = std.num.max(from, a.saturating_sub(qlen - 1))
+                        let hi_i = lower_bound(hits, min_start)
+                        while hi_i < hits.len {
+                            let hit = hits[hi_i]
+                            if hit >= b { break }
+                            if hit + qlen <= end {
+                                mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0)
+                            }
+                            hi_i += 1
+                        }
+                    } else {
+                        // Start early enough to catch a match that began on the row above.
+                        let at = s.floor_char_boundary(std.num.max(from, a.saturating_sub(qlen)))
+                        while find_text(s[0..end], query, at) is .Some(hit) {
+                            if hit >= b { break }
+                            mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0)
+                            at = hit + qlen
+                        }
                     }
                 }
                 if lo != hi && lo <= b && hi > a {
                     // Show that a selected line break is part of the selection.
-                    let tail = if hi > end && k + 1 == starts.len() { m.metrics.cell_w * 0.5 } else { 0.0 }
+                    let tail = if hi > end && k + 1 == starts.len() { cw * 0.5 } else { 0.0 }
                     mark(m, left, mut v, s, a, b, lo, hi, y, m.look.selection, tail)
                 }
+                while sp_idx < sp_len && spans[sp_idx].to <= a { sp_idx += 1 }
                 let col: u64 = 0
-                for p in spans {
-                    if p.to <= a || p.from >= b { continue }
+                let j = sp_idx
+                while j < sp_len {
+                    let p = spans[j]
+                    if p.from >= b { break }
                     let face = if p.bold && p.italic { m.faces.bold_italic } else if p.bold { m.faces.bold } else if p.italic { m.faces.italic } else { ui.FACE_MONO }
-                    col = draw_run(m, left, mut v, mut emoji, s, std.num.max(p.from, a), std.num.min(p.to, b), col, y, ink_color(m.look, p.ink), face)
+                    col = draw_run(m, left, mut v, mut emoji, s, bytes, std.num.max(p.from, a), std.num.min(p.to, b), col, y, ink_color(m.look, p.ink), face)
+                    j += 1
                 }
             }
             row += starts.len()
@@ -165,7 +200,8 @@ fn draw_caret(m: Model, d: Doc, mut v: ui.View<Msg>, mut emoji: Vec<Emoji>) {
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, w, r.h), fill: m.look.selected })
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y + r.h - 2.0, w, 1.0), fill: m.look.caret })
     let col = ((r.x - left) / m.metrics.cell_w + 0.5).to_u64()
-    let _ = draw_run(m, left, mut v, mut emoji, m.preedit, 0, m.preedit.len(), col, r.y, m.look.text, ui.FACE_MONO)
+    let pre_bytes: [u8] = m.preedit
+    let _ = draw_run(m, left, mut v, mut emoji, m.preedit, pre_bytes, 0, m.preedit.len(), col, r.y, m.look.text, ui.FACE_MONO)
 }
 
 fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
@@ -173,16 +209,19 @@ fn draw_doc_tabs(m: Model, mut v: ui.View<Msg>) {
     let p = m.projects[m.active]
     let on_text = text_style(mut v, m.look.text, UI_PT - 1.0, ui.FACE_REGULAR)
     let off_text = text_style(mut v, m.look.muted, UI_PT - 1.0, ui.FACE_REGULAR)
+    let dot = v.style(ui.Style { radius: 3.5, bg: .Some(m.look.caret) })
     for i in 0..p.docs.len() {
         let d = p.docs[i]
         let shown = i == p.doc
         v.row_ix(i, tab_box(mut v, m.look, shown)) { mut v =>
             v.on_click(.ShowDoc(i))
             v.describe(if shown { ui.SELECTED } else { 0 }, d.name)
-            if d.buf.dirty() { v.system_symbol("unsaved", "circle.fill", 8.0, 7.0, 0, .Color(m.look.caret)) }
-            draw_icon(m, mut v, file_icon(d.name))
+            if d.buf.dirty() {
+                v.col("unsaved", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot }) { mut v => v.decorative() }
+            }
+            draw_icon(m, mut v, d.icon)
             v.text_box("name", d.name, .Fill, .Hug, if shown { on_text } else { off_text })
-            close_button(mut v, m.look, "Close file", .CloseDoc(i))
+            close_button(m, mut v, "Close file", .CloseDoc(i))
         }
         rule(mut v, m.look, "edge${i}")
     }
@@ -212,17 +251,33 @@ fn draw_find(m: Model, d: Doc, query: str, mut v: ui.View<Msg>) {
     let text = text_style(mut v, if query.is_empty() { m.look.faint } else { m.look.text }, UI_PT, ui.FACE_REGULAR)
     let count = text_style(mut v, m.look.muted, UI_PT - 1.0, ui.FACE_REGULAR)
     let caret = v.style(ui.Style { bg: .Some(m.look.caret) })
-    let all = find_all(d.buf.text, query)
-    let (from, _) = d.selection()
+    let total: u64 = 0
     let nth: u64 = 0
-    for i in 0..all.len() { if all[i] == from && d.has_selection() { nth = i + 1 } }
+    if !query.is_empty() {
+        let (from, _) = d.selection()
+        if d.find_valid && d.find_rev == d.buf.rev && d.find_query == query {
+            let hits: [u64] = d.find_hits.view_of()
+            total = hits.len
+            if d.has_selection() {
+                let idx = lower_bound(hits, from)
+                if idx < total && hits[idx] == from { nth = idx + 1 }
+            }
+        } else {
+            let all = find_all(d.buf.text, query)
+            total = all.len()
+            if d.has_selection() {
+                let idx = lower_bound(all.view_of(), from)
+                if idx < total && all[idx] == from { nth = idx + 1 }
+            }
+        }
+    }
     v.row("find", ui.Box { h: .Fixed { pt: STRIP_H }, align: .Center, gap: 2.0, pad: ui.Insets.xy(EDIT_PAD_X, 0.0), style: st }) { mut v =>
         if !query.is_empty() { v.text("query", query, text) }
         if m.focus == .Find { v.col("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 15.0 }, style: caret }) { mut v => v.decorative() } }
         if query.is_empty() { v.text("hint", "Find", text) }
         v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
         if !query.is_empty() {
-            v.text("count", if all.is_empty() { "None" } else if nth > 0 { "${nth} of ${all.len()}" } else { "${all.len()}" }, count)
+            v.text("count", if total == 0 { "None" } else if nth > 0 { "${nth} of ${total}" } else { "${total}" }, count)
         }
     }
 }
@@ -240,7 +295,7 @@ fn draw_editor(m: Model, a: Areas, mut v: ui.View<Msg>) {
             let d = m.projects[m.active].docs[i]
             if d.conflict { draw_conflict(m, mut v) }
             if m.find is .Some(query) { draw_find(m, d, query, mut v) }
-            draw_text(m, d, text_area(m).h, mut v)
+            draw_text(m, d, a.editor.w, text_area(m).h, mut v)
         } else {
             hint_text(m, mut v, if m.has_project() { "No file open" } else { "⌘O to add a project" })
         }

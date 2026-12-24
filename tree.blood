@@ -8,6 +8,8 @@ struct Node {
     depth: u64
     is_dir: bool
     open: bool = false
+    /// Pre-resolved icon name for this node, avoiding repeated table lookups per frame.
+    icon_name: str = ""
 }
 
 /// Never worth showing.
@@ -18,20 +20,23 @@ fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
 /// Folders first, then names without regard to case.
 fn node_order(a: Node, b: Node) -> Ordering {
     if a.is_dir != b.is_dir { return if a.is_dir { .Less } else { .Greater } }
-    let n = std.num.min(a.name.len(), b.name.len())
+    let ab: [u8] = a.name
+    let bb: [u8] = b.name
+    let n = std.num.min(ab.len, bb.len)
     for i in 0..n {
-        let x = lower(a.name.byte(i))
-        let y = lower(b.name.byte(i))
+        let x = lower(ab[i])
+        let y = lower(bb[i])
         if x != y { return if x < y { .Less } else { .Greater } }
     }
+    if ab.len != bb.len { return if ab.len < bb.len { .Less } else { .Greater } }
     a.name.cmp(b.name)
 }
 
 /// What is directly inside `dir`, sorted. A folder that can't be read shows as empty.
 fn read_folder(dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs } {
     let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
-    let out: Vec<Node> = []
-    for e in found {
+    let out: Vec<Node> = Vec.with_capacity(found.len())
+    for e in move found {
         if hidden_name(e.name) { continue }
         let path = std.path.join(dir, e.name)
         // A link to a folder opens like a folder.
@@ -40,7 +45,8 @@ fn read_folder(dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs } {
             .Symlink => try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
             _ => false
         }
-        out.push(Node { path: move path, name: e.name.clone(), depth, is_dir })
+        let icon_name = if is_dir { folder_icon(e.name, false) } else { file_icon(e.name) }
+        out.push(Node { path: move path, name: move e.name, depth, is_dir, icon_name: move icon_name })
     }
     out.sort_by(node_order)
     out
@@ -51,10 +57,15 @@ fn grow(mut into: Vec<Node>, dir: str, depth: u64, open: Set<str>) needs { std.s
     if depth > 64 { return }
     for node in move read_folder(dir, depth) {
         let expand = node.is_dir && open.contains(node.path)
-        let path = node.path.clone()
-        node.open = expand
-        into.push(move node)
-        if expand { grow(mut into, path, depth + 1, open) }
+        if expand {
+            let path = node.path.clone()
+            node.open = true
+            node.icon_name = folder_icon(node.name, true)
+            into.push(move node)
+            grow(mut into, path, depth + 1, open)
+        } else {
+            into.push(move node)
+        }
     }
 }
 
@@ -63,11 +74,14 @@ fn grow(mut into: Vec<Node>, dir: str, depth: u64, open: Set<str>) needs { std.s
 fn Project.refresh_tree(mut p: Project) -> bool needs { std.sys.Fs } {
     let open: Set<str> = Set.new()
     for n in p.tree { if n.open { let _ = open.insert(n.path.clone()) } }
-    let next: Vec<Node> = []
+    let next: Vec<Node> = Vec.with_capacity(p.tree.len())
     grow(mut next, p.path, 0, open)
     let same = next.len() == p.tree.len()
     if same { for i in 0..next.len() { if next[i].path != p.tree[i].path || next[i].is_dir != p.tree[i].is_dir { same = false; break } } }
-    if !same { p.tree = move next }
+    if !same {
+        p.tree = move next
+        p.tree_rev += 1
+    }
     !same
 }
 
@@ -79,15 +93,17 @@ fn Project.toggle_folder(mut p: Project, i: u64) needs { std.sys.Fs } {
     while end < p.tree.len() && p.tree[end].depth > depth { end += 1 }
     let opening = !p.tree[i].open
     p.tree[i].open = opening
-    let next: Vec<Node> = []
-    let path = p.tree[i].path.clone()
+    p.tree[i].icon_name = folder_icon(p.tree[i].name, opening)
+    let children = if opening { read_folder(p.tree[i].path, depth + 1) } else { [] }
+    let next: Vec<Node> = Vec.with_capacity(p.tree.len() - (end - i - 1) + children.len())
     let k: u64 = 0
     for node in move std.mem.replace(mut p.tree, []) {
         if k <= i || k >= end { next.push(move node) }
-        if k == i && opening { for child in move read_folder(path, depth + 1) { next.push(move child) } }
+        if k == i && opening { for child in move std.mem.replace(mut children, []) { next.push(move child) } }
         k += 1
     }
     p.tree = move next
+    p.tree_rev += 1
 }
 
 /// The folder a new file belongs in: the selected folder, or the one holding the selected file.

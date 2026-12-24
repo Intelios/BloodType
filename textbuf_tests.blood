@@ -180,6 +180,51 @@ test "markdown colours" {
     assert styled("2 * 3 * 4") == "Text:2 * 3 * 4"
     assert styled("\\*a\\* `*`") == "Text:\\*a\\* |Code:`*`"
     assert styled("see https://x.y/z ok") == "Text:see |Url:https://x.y/z|Text: ok"
+    assert styled("\\http://no \\*http://yes hhttp://ok a:b https://z") == "Text:\\http://no \\*|Url:http://yes|Text: h|Url:http://ok|Text: a:b |Url:https://z"
+}
+
+test "ascii jump wrapping handles hanging spaces and hyphens" {
+    assert rows_of("a   b", 2) == ["a   ", "b"]
+    assert rows_of("   a", 2) == ["   ", "a"]
+    assert rows_of("a-bcdefg", 3) == ["a-", "bcd", "efg"]
+    assert rows_of("ab   ", 2) == ["ab   "]
+    assert rows_of("a-   b", 2) == ["a-   ", "b"]
+    assert rows_of("a----b", 3) == ["a--", "--b"]
+}
+
+test "fenwick layout matches linear sums across multiple 64-line blocks" {
+    let text = ""
+    for i in 0..220 {
+        if i % 5 == 0 { text.push("a very long line that wraps across several rows when columns are narrow indeed\n") }
+        else if i == 40 || i == 150 { text.push("```\n") }
+        else { text.push("line ${i}\n") }
+    }
+    let b = TextBuf.of(move text)
+    let l = Layout.of(b, 20)
+    let sum: u64 = 0
+    for i in 0..b.lines.len() {
+        assert l.row_of(i) == sum
+        for off in 0..l.rows[i].to_u64() {
+            assert l.line_at(sum + off) == (i, sum)
+        }
+        sum += l.rows[i].to_u64()
+    }
+    assert sum == l.total
+    // Single-line edit (in-place BIT update) and multi-line edit (BIT rebuild) keep sums exact.
+    let c1 = b.replace(b.lines[100], b.lines[100], "extra long prefix that forces wrapping across rows ", 0, 0, .Never)
+    l.patch(b, c1)
+    let c2 = b.replace(b.lines[70], b.lines[75], "one\ntwo\n", 0, 0, .Never)
+    l.patch(b, c2)
+    let fresh = Layout.of(b, 20)
+    assert l.rows == fresh.rows
+    assert l.total == fresh.total
+    assert l.fence == fresh.fence
+    let check_sum: u64 = 0
+    for i in 0..b.lines.len() {
+        assert l.row_of(i) == check_sum
+        assert l.line_at(check_sum) == (i, check_sum)
+        check_sum += l.rows[i].to_u64()
+    }
 }
 
 test "code fences colour everything until they close" {

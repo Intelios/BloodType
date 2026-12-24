@@ -70,17 +70,18 @@ fn Model.remember(m: Model) -> Saved {
 }
 
 /// Opens a file as it was. Unsaved edits come back; if the file has changed since, it asks.
+/// Layout is deferred (`cols = 0`) until the tab is actually shown on screen.
 fn SavedDoc.recall(s: SavedDoc) -> Option<Doc> needs { std.sys.Fs } {
     let was: Option<Stamp> = if s.inode == 0 && s.size == 0 && s.modified == 0 { .None } else { .Some(Stamp { modified_ns: s.modified, len: s.size, inode: s.inode }) }
     let d = match s.unsaved {
         .Some(text) => {
-            let d = Doc.of(s.path, text, was)
+            let d = Doc.of(s.path, text.clone(), was, 0)
             d.buf.saved = .None
             let now = stamp_of(s.path)
             d.conflict = now is .Some(_) && now != was
             move d
         }
-        .None => match read_doc(s.path) { .Ok(d) => move d, .Err(_) => return .None }
+        .None => match read_doc(s.path, 0) { .Ok(d) => move d, .Err(_) => return .None }
     }
     d.caret = d.buf.snap(s.caret)
     d.anchor = d.caret
