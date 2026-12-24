@@ -151,6 +151,147 @@ test "tab moves selected lines in and out" {
     assert d.buf.text == "a\n\nb\nc"
 }
 
+test "Tab and Shift+Tab move a markdown list bullet by two spaces and keep the caret" {
+    // Empty bullet right after Shift+Enter.
+    let d = doc("- one", 80)
+    d.move_to(5, false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n- "
+    assert d.caret == 8
+    d.indent(false)
+    assert d.buf.text == "- one\n  - "
+    assert d.caret == 10
+    assert !d.has_selection()
+    assert guides_of(d.buf.text, 1) == [0]
+    d.indent(false)
+    assert d.buf.text == "- one\n    - "
+    assert d.caret == 12
+    d.indent(true)
+    assert d.buf.text == "- one\n  - "
+    assert d.caret == 10
+    d.indent(true)
+    assert d.buf.text == "- one\n- "
+    assert d.caret == 8
+    // No leading spaces left: Shift+Tab is a no-op and adds no undo step.
+    let before_undo = d.buf.undo.len()
+    d.indent(true)
+    assert d.buf.text == "- one\n- "
+    assert d.caret == 8
+    assert d.buf.undo.len() == before_undo
+    // Undo brings back the indented bullet and its caret.
+    d.undo(false)
+    assert d.buf.text == "- one\n  - "
+    assert d.caret == 10
+
+    // Caret before marker, after marker, mid-word, at end of line, and with selection.
+    let d = doc("- hello", 80)
+    d.move_to(4, false)
+    d.indent(false)
+    assert d.buf.text == "  - hello"
+    assert d.caret == 6
+    d.move_to(0, false)
+    d.indent(false)
+    assert d.buf.text == "    - hello"
+    assert d.caret == 2
+    d.move_to(d.buf.text.len(), false)
+    d.indent(true)
+    assert d.buf.text == "  - hello"
+    assert d.caret == d.buf.text.len()
+    // Selection on one bullet line stays on the same words (including backwards).
+    d.anchor = 9
+    d.caret = 4
+    d.indent(false)
+    assert d.buf.text == "    - hello"
+    assert d.anchor == 11
+    assert d.caret == 6
+    d.indent(true)
+    assert d.buf.text == "  - hello"
+    assert d.anchor == 9
+    assert d.caret == 4
+}
+
+test "Tab and Shift+Tab work on all markdown list markers and multi-line lists" {
+    for sample in ["* item", "+ item", "1. item", "2) item", "- [ ] todo", "- [x] done"] {
+        let d = doc(sample, 80)
+        d.move_to(d.buf.text.len(), false)
+        d.indent(false)
+        assert d.buf.text == "  ${sample}"
+        assert d.caret == d.buf.text.len()
+        d.indent(true)
+        assert d.buf.text == sample
+        assert d.caret == d.buf.text.len()
+    }
+
+    // Multi-line nested list keeps its hierarchy on Tab and Shift+Tab.
+    let d = doc("- a\n  - b\n    - c", 80)
+    d.anchor = 0
+    d.caret = d.buf.text.len()
+    d.indent(false)
+    assert d.buf.text == "  - a\n    - b\n      - c"
+    d.indent(true)
+    assert d.buf.text == "- a\n  - b\n    - c"
+
+    // Blank lines and indented continuations inside a list block move by two spaces too.
+    let d = doc("- a\n  more\n\n- b", 80)
+    d.anchor = 0
+    d.caret = d.buf.text.len()
+    d.indent(false)
+    assert d.buf.text == "  - a\n    more\n\n  - b"
+    d.indent(true)
+    assert d.buf.text == "- a\n  more\n\n- b"
+
+    // Leading tab before a bullet still moves right visibly and reverses cleanly.
+    let d = doc("\t- item", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.indent(false)
+    assert d.buf.text == "\t  - item"
+    assert d.caret == d.buf.text.len()
+    d.indent(true)
+    assert d.buf.text == "\t- item"
+    d.indent(true)
+    assert d.buf.text == "- item"
+
+    // CRLF line endings stay intact.
+    let d = doc("- a\r\n- b", 80)
+    d.anchor = 0
+    d.caret = d.buf.text.len()
+    d.indent(false)
+    assert d.buf.text == "  - a\r\n  - b"
+    d.indent(true)
+    assert d.buf.text == "- a\r\n- b"
+
+    // Lazy layout (cols == 0) still indents a markdown bullet safely.
+    let d = Doc.of("/p/lazy.md", "- item", .None, 0)
+    d.move_to(2, false)
+    d.indent(false)
+    assert d.buf.text == "  - item"
+    assert d.caret == 4
+}
+
+test "Tab leaves code fences, plain text files and non-list lines at four-space tabs" {
+    let d = doc("```\n- code\n```", 80)
+    d.move_to(6, false)
+    d.indent(false)
+    assert d.buf.text == "```\n-   code\n```"
+
+    let d = plain("- hello")
+    d.move_to(2, false)
+    d.indent(false)
+    assert d.buf.text == "-   hello"
+
+    let d = doc("  plain", 80)
+    d.move_to(2, false)
+    d.indent(false)
+    assert d.buf.text == "    plain"
+
+    // Single-line Shift+Tab on a non-list line removes up to four spaces and keeps the caret.
+    let d = doc("    hello", 80)
+    d.move_to(6, false)
+    d.indent(true)
+    assert d.buf.text == "hello"
+    assert d.caret == 2
+}
+
 test "a reload keeps the caret with the words around it" {
     let d = doc("one two three", 80)
     d.move_to(8, false)
