@@ -185,11 +185,40 @@ test "markdown colours" {
 
 test "ascii jump wrapping handles hanging spaces and hyphens" {
     assert rows_of("a   b", 2) == ["a   ", "b"]
-    assert rows_of("   a", 2) == ["   ", "a"]
     assert rows_of("a-bcdefg", 3) == ["a-", "bcd", "efg"]
     assert rows_of("ab   ", 2) == ["ab   "]
     assert rows_of("a-   b", 2) == ["a-   ", "b"]
     assert rows_of("a----b", 3) == ["a--", "--b"]
+    // Too narrow for the indentation to keep its place: the rows start at the edge, as before.
+    assert rows_of("   a", 2) == ["   a"]
+}
+
+test "wrapped rows keep the line's indentation" {
+    assert rows_of("  - aa bb", 6) == ["  - aa ", "bb"]
+    assert rows_of("  one two three", 10) == ["  one two ", "three"]
+    assert rows_of("  one two three", 40) == ["  one two three"]
+    // Too narrow to keep any: the rows start at the edge as before.
+    assert rows_of("   a", 2) == ["   a"]
+    // The indentation never leaves less than four cells for text.
+    assert line_hang("          x", 0, 10) == 6
+    assert line_hang("          x", 0, 80) == 10
+    assert line_hang("\tx", 0, 80) == 4
+    assert line_hang("x", 0, 80) == 0
+}
+
+test "every row of an indented line starts on a character and is counted" {
+    for seed in 0..200 {
+        let r = std.rand.seeded(7000 + seed)
+        let text = ""
+        for _ in 0..r.below(6) { text.push(" "); text.push(random_text(mut r, 12)) }
+        let b = TextBuf.of(move text)
+        let cols = 4 + r.below(10)
+        let l = Layout.of(b, cols)
+        let at: Vec<u64> = []
+        wrap_line(b.text, 0, b.line_end(0), cols, mut at)
+        assert at.len() == l.rows[0].to_u64()
+        for k in 1..at.len() { assert stands(b, at[k]) }
+    }
 }
 
 test "fenwick layout matches linear sums across multiple 64-line blocks" {

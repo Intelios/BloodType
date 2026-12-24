@@ -26,10 +26,10 @@ fn cell_at(s: str, at: u64, to: u64, col: u64) -> Cell {
     cell_at_bytes(bytes, s, at, to, col)
 }
 
-/// Cells taken by `from..to` when it starts a row.
-fn cells(s: str, from: u64, to: u64) -> u64 {
+/// Cells taken by `from..to` when it starts a row in column `start`.
+fn cells(s: str, from: u64, to: u64, start: u64 = 0) -> u64 {
     let bytes: [u8] = s
-    let col: u64 = 0
+    let col = start
     let at = from
     while at < to {
         let stop = std.bytes.find_stop_nibble(bytes, at, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI)
@@ -49,20 +49,46 @@ fn cells(s: str, from: u64, to: u64) -> u64 {
     col
 }
 
+/// A row keeps room for at least this many cells of text beside the indentation.
+const MIN_ROW: u64 = 4
+
+/// Where a line's indentation ends, how many cells it takes on the first row, and the column the rows
+/// after the first start at. That column is capped so text still fits when the editor is narrow.
+@derive(Copy)
+priv struct Indent { body: u64, lead: u64, hang: u64 }
+
+priv fn indent_bytes(bytes: [u8], s: str, from: u64, to: u64, cols: u64) -> Indent {
+    let body = skip_spaces_bytes(bytes, from, to)
+    if body == from { return Indent { body: from, lead: 0, hang: 0 } }
+    let lead = if std.bytes.find_byte(bytes, from, body, '\t') >= body { body - from } else { cells(s, from, body) }
+    Indent { body, lead, hang: std.num.min(lead, cols.saturating_sub(MIN_ROW)) }
+}
+
+/// The column the rows after the first of the line `from..` start at.
+fn line_hang(s: str, from: u64, cols: u64) -> u64 {
+    let bytes: [u8] = s
+    indent_bytes(bytes, s, from, s.len(), cols).hang
+}
+
 /// Fills `out` with where each row of `from..to` starts. Breaks after spaces when it can.
-/// Spaces at the end of a row hang past the edge rather than starting the next one.
+/// Spaces at the end of a row hang past the edge rather than starting the next one. The rows after
+/// the first start at the line's indentation, so they line up under the text and not the edge.
 @overflow(wrap)
 fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
     out.clear()
     out.push(from)
     let bytes: [u8] = s
+    let ind = indent_bytes(bytes, s, from, to, cols)
     // A character never takes more cells than bytes, except a tab.
-    if to - from <= cols && std.bytes.find_byte(bytes, from, to, '\t') >= to { return }
-    if std.bytes.find_stop_nibble(bytes, from, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
-        // Pure printable ASCII: every byte is 1 cell, so jump directly to `row + cols`.
-        let row = from
-        while to - row > cols {
-            let cut = row + cols
+    let first = std.num.max(cols.saturating_sub(ind.lead), 1)
+    if to - ind.body <= first && std.bytes.find_byte(bytes, ind.body, to, '\t') >= to { return }
+    if std.bytes.find_stop_nibble(bytes, ind.body, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
+        // Pure printable ASCII: every byte is 1 cell, so jump directly to `row + width`.
+        let row = ind.body
+        let rest = cols - ind.hang
+        let width = first
+        while to - row > width {
+            let cut = row + width
             while cut < to && bytes[cut] == ' ' { cut += 1 }
             if cut >= to { break }
             let brk = cut
@@ -73,13 +99,14 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
             }
             row = if brk > row { brk } else { cut }
             out.push(row)
+            width = rest
         }
         return
     }
-    let row = from
-    let brk = from
-    let at = from
-    let col: u64 = 0
+    let row = ind.body
+    let brk = ind.body
+    let at = ind.body
+    let col = ind.lead
     while at < to {
         let b = bytes[at]
         if b >= 32 && b < 127 && (at + 1 == to || bytes[at + 1] < 128) {
@@ -87,7 +114,7 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
             if !space && col + 1 > cols && at > row {
                 row = if brk > row { brk } else { at }
                 out.push(row)
-                col = cells(s, row, at)
+                col = cells(s, row, at, ind.hang)
                 continue
             }
             col += 1
@@ -100,7 +127,7 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
         if !space && col + c.width > cols && at > row {
             row = if brk > row { brk } else { at }
             out.push(row)
-            col = cells(s, row, at)
+            col = cells(s, row, at, ind.hang)
             continue
         }
         col += c.width
@@ -113,12 +140,16 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
 @overflow(wrap)
 priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
     let bytes: [u8] = s
-    if to - from <= cols && std.bytes.find_byte(bytes, from, to, '\t') >= to { return 1 }
-    if std.bytes.find_stop_nibble(bytes, from, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
+    let ind = indent_bytes(bytes, s, from, to, cols)
+    let first = std.num.max(cols.saturating_sub(ind.lead), 1)
+    if to - ind.body <= first && std.bytes.find_byte(bytes, ind.body, to, '\t') >= to { return 1 }
+    if std.bytes.find_stop_nibble(bytes, ind.body, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
         let count: u32 = 1
-        let row = from
-        while to - row > cols {
-            let cut = row + cols
+        let row = ind.body
+        let rest = cols - ind.hang
+        let width = first
+        while to - row > width {
+            let cut = row + width
             while cut < to && bytes[cut] == ' ' { cut += 1 }
             if cut >= to { break }
             let brk = cut
@@ -129,14 +160,15 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
             }
             row = if brk > row { brk } else { cut }
             count += 1
+            width = rest
         }
         return count
     }
     let count: u32 = 1
-    let row = from
-    let brk = from
-    let at = from
-    let col: u64 = 0
+    let row = ind.body
+    let brk = ind.body
+    let at = ind.body
+    let col = ind.lead
     while at < to {
         let b = bytes[at]
         if b >= 32 && b < 127 && (at + 1 == to || bytes[at + 1] < 128) {
@@ -144,7 +176,7 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
             if !space && col + 1 > cols && at > row {
                 row = if brk > row { brk } else { at }
                 count += 1
-                col = cells(s, row, at)
+                col = cells(s, row, at, ind.hang)
                 continue
             }
             col += 1
@@ -157,7 +189,7 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
         if !space && col + c.width > cols && at > row {
             row = if brk > row { brk } else { at }
             count += 1
-            col = cells(s, row, at)
+            col = cells(s, row, at, ind.hang)
             continue
         }
         col += c.width

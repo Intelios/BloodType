@@ -22,7 +22,7 @@ fn App.edit_event(mut app: App, ev: ui.engine.HostEvent, ime: str) needs { Sys }
     if app.find_key(i, key, mods) { return }
     let page = std.num.max(1, (text_area(app.m).h / app.m.metrics.cell_h).to_u64().saturating_sub(2)).to_i64()
     match key {
-        .Enter => { app.m.projects[p].docs[i].new_line(); return }
+        .Enter => { app.m.projects[p].docs[i].new_line(mods.shift); return }
         .Tab => { app.m.projects[p].docs[i].indent(mods.shift); return }
         .Escape => { app.m.projects[p].docs[i].anchor = app.m.projects[p].docs[i].caret; return }
         .Space => { app.m.projects[p].docs[i].type_text(" "); return }

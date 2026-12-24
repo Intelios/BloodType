@@ -70,13 +70,13 @@ priv fn lower_bound(hits: [u64], target: u64) -> u64 {
     lo
 }
 
-/// Colours `lo..hi` of the row `from..to`, wherever they overlap.
-fn mark(m: Model, left: f32, mut v: ui.View<Msg>, s: str, from: u64, to: u64, lo: u64, hi: u64, y: f32, fill: ui.Color, tail: f32) {
+/// Colours `lo..hi` of the row `from..to`, wherever they overlap. The row starts `off` cells in.
+fn mark(m: Model, left: f32, mut v: ui.View<Msg>, s: str, from: u64, to: u64, lo: u64, hi: u64, y: f32, fill: ui.Color, tail: f32, off: u64) {
     let a = std.num.max(from, lo)
     let b = std.num.min(to, hi)
     if a > b || (a == b && tail == 0.0) { return }
-    let x = cells(s, from, a).to_f32() * m.metrics.cell_w
-    let w = cells(s, from, b).to_f32() * m.metrics.cell_w - x + tail
+    let x = cells(s, from, a, off).to_f32() * m.metrics.cell_w
+    let w = cells(s, from, b, off).to_f32() * m.metrics.cell_w - x + tail
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + x, y, w, m.metrics.cell_h), fill })
 }
 
@@ -98,6 +98,7 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
     let spans: Vec<Span> = []
     let starts: Vec<u64> = []
     let emoji: Vec<Emoji> = []
+    let guides: Vec<u64> = []
     let top = std.f32.max(0.0, (d.y - EDIT_PAD_Y) / ch).to_u64()
     let (line, row) = d.layout.line_at(top)
     let mono_font = ui.Font.sized(FONT_PT, ui.FACE_MONO)
@@ -108,6 +109,8 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
             let from = d.buf.lines[line]
             let end = d.buf.line_end(line)
             wrap_line(s, from, end, d.layout.cols, mut starts)
+            let hang = if starts.len() > 1 { line_hang(s, from, d.layout.cols) } else { 0 }
+            if d.md { list_guides(d.buf, line, d.layout.fence[line], mut guides) }
             if d.md { style_line(s, from, end, d.layout.fence[line], mut spans) } else {
                 spans.clear()
                 if end > from { spans.push(Span { from, to: end, ink: .Text }) }
@@ -126,7 +129,11 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
                 let a = starts[k]
                 let b = if k + 1 < starts.len() { starts[k + 1] } else { end }
                 let y = y0 + k.to_f32() * ch
+                let off = if k > 0 { hang } else { 0 }
                 if y + ch < 0.0 || y > h { continue }
+                for g in 0..guides.len() {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + guides[g].to_f32() * cw + 2.0, y, 1.0, ch), fill: m.look.guide })
+                }
                 if qlen > 0 {
                     if use_cached_hits {
                         let hits: [u64] = d.find_hits.view_of()
@@ -136,7 +143,7 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
                             let hit = hits[hi_i]
                             if hit >= b { break }
                             if hit + qlen <= end {
-                                mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0)
+                                mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0, off)
                             }
                             hi_i += 1
                         }
@@ -145,7 +152,7 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
                         let at = s.floor_char_boundary(std.num.max(from, a.saturating_sub(qlen)))
                         while find_text(s[0..end], query, at) is .Some(hit) {
                             if hit >= b { break }
-                            mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0)
+                            mark(m, left, mut v, s, a, b, hit, hit + qlen, y, m.look.found, 0.0, off)
                             at = hit + qlen
                         }
                     }
@@ -153,10 +160,10 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
                 if lo != hi && lo <= b && hi > a {
                     // Show that a selected line break is part of the selection.
                     let tail = if hi > end && k + 1 == starts.len() { cw * 0.5 } else { 0.0 }
-                    mark(m, left, mut v, s, a, b, lo, hi, y, m.look.selection, tail)
+                    mark(m, left, mut v, s, a, b, lo, hi, y, m.look.selection, tail, off)
                 }
                 while sp_idx < sp_len && spans[sp_idx].to <= a { sp_idx += 1 }
-                let col: u64 = 0
+                let col: u64 = off
                 let j = sp_idx
                 while j < sp_len {
                     let p = spans[j]

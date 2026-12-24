@@ -96,10 +96,24 @@ fn Doc.paste(mut d: Doc, text: str) {
     d.edit(from, to, text, .Never)
 }
 
-/// A new line that starts with the same indentation as this one.
-fn Doc.new_line(mut d: Doc) {
+/// A new line that starts with the same indentation as this one. `list` starts the next list item
+/// in markdown, and removes the marker of an item that is still empty.
+fn Doc.new_line(mut d: Doc, list: bool = false) {
     let (from, to) = d.selection()
-    let start = d.buf.lines[d.buf.line_of(from)]
+    let line = d.buf.line_of(from)
+    let start = d.buf.lines[line]
+    let end = d.buf.line_end(line)
+    let item: Option<(u64, u64)> = if list && d.md && (line >= d.layout.fence.len() || d.layout.fence[line] == 0) { list_item(d.buf.text, start, end) } else { .None }
+    if item is .Some((at, n)) && from >= at + n {
+        let indent = d.buf.text[start..at].clone()
+        if skip_spaces(d.buf.text, at + n, end) == end {
+            d.edit(at, end, "", .Never)
+            return
+        }
+        let marker = next_item(d.buf.text[at..at + n].clone())
+        d.edit(from, to, "${d.eol}${indent}${marker}", .Never)
+        return
+    }
     let indent = d.buf.text[start..skip_spaces(d.buf.text, start, from)].clone()
     d.edit(from, to, "${d.eol}${indent}", .Never)
 }
@@ -142,14 +156,16 @@ fn Doc.delete(mut d: Doc, right: bool, unit: ui.CaretUnit) {
     d.edit(std.num.min(at, d.caret), std.num.max(at, d.caret), "", join)
 }
 
-/// Row and column of the caret position `at`, counting wrapped rows from the top.
+/// Row and column of the caret position `at`, counting wrapped rows from the top. Rows after the
+/// first sit at the line's indentation.
 fn Doc.place(d: Doc, at: u64) -> (u64, u64) {
     let line = d.buf.line_of(at)
     let starts: Vec<u64> = []
     wrap_line(d.buf.text, d.buf.lines[line], d.buf.line_end(line), d.layout.cols, mut starts)
     let k = starts.len() - 1
     while k > 0 && starts[k] > at { k -= 1 }
-    (d.layout.row_of(line) + k, cells(d.buf.text, starts[k], at))
+    let hang = if k > 0 { line_hang(d.buf.text, d.buf.lines[line], d.layout.cols) } else { 0 }
+    (d.layout.row_of(line) + k, cells(d.buf.text, starts[k], at, hang))
 }
 
 /// The caret position nearest to column `col` of row `row`.
@@ -160,11 +176,13 @@ fn Doc.at_cell(d: Doc, row: u64, col: f32) -> u64 {
     let k = std.num.min(row.saturating_sub(first), starts.len() - 1)
     let last = k + 1 == starts.len()
     let end = if last { d.buf.line_end(line) } else { starts[k + 1] }
+    let hang = if k > 0 { line_hang(d.buf.text, d.buf.lines[line], d.layout.cols) } else { 0 }
+    let want = std.f32.max(0.0, col - hang.to_f32())
     let at = starts[k]
     let c: u64 = 0
     while at < end {
-        let cell = cell_at(d.buf.text, at, end, c)
-        if col < c.to_f32() + cell.width.to_f32() * 0.5 { break }
+        let cell = cell_at(d.buf.text, at, end, c + hang)
+        if want < c.to_f32() + cell.width.to_f32() * 0.5 { break }
         // The very end of a wrapped row is the start of the next one, so stop just before it.
         if cell.end >= end && !last { break }
         c += cell.width

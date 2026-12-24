@@ -53,6 +53,57 @@ test "every caret position is where a click on it lands" {
     assert checked > 500
 }
 
+test "clicks and the caret agree on the wrapped rows of an indented line" {
+    let d = doc("  one two three four five six seven", 12)
+    assert d.place(10) == (1, 2)
+    assert d.at_cell(1, 2.0) == 10
+    // Left of the indentation is still the start of the row.
+    assert d.at_cell(1, 0.0) == 10
+    assert d.at_cell(1, 2.4) == 10
+    assert d.at_cell(1, 2.6) == 11
+}
+
+fn guides_of(text: str, line: u64) -> Vec<u64> {
+    let d = doc(text, 80)
+    let out: Vec<u64> = []
+    list_guides(d.buf, line, d.layout.fence[line], mut out)
+    out
+}
+
+test "indent guides follow the items that enclose a nested one" {
+    let list = "- a\n  - b\n    - c\n      - d\n- e\n"
+    assert guides_of(list, 0).is_empty()
+    assert guides_of(list, 1) == [0]
+    assert guides_of(list, 2) == [2, 0]
+    assert guides_of(list, 3) == [4, 2, 0]
+    assert guides_of("- a\n    - b\n        - c\n", 1) == [0]
+    assert guides_of("- a\n    - b\n        - c\n", 2) == [4, 0]
+    // Blank lines and indented text that isn't an item sit inside the list.
+    assert guides_of("- a\n  - b\n\n    - c\n", 3) == [2, 0]
+    assert guides_of("- a\n  - b\n\n  more text\n  - c\n", 4) == [0]
+    // Text at the edge ends the list.
+    assert guides_of("- a\nDone\n  - c\n", 2).is_empty()
+    assert guides_of("1. a\n   1. b\n", 1) == [0]
+    assert guides_of("- [ ] a\n  - [x] b\n", 1) == [0]
+    // A list inside a code block is not a list.
+    assert guides_of("- a\n```\n  - b\n```\n", 2).is_empty()
+}
+
+test "a guide line doesn't outlive the list it belongs to" {
+    let d = doc("- a\n  - b\n\n2. c\n> q\n", 80)
+    let out: Vec<u64> = []
+    list_guides(d.buf, 1, 0, mut out)
+    assert out == [0]
+    list_guides(d.buf, 2, 0, mut out)
+    assert out.is_empty()
+    list_guides(d.buf, 1, 0, mut out)
+    list_guides(d.buf, 3, 0, mut out)
+    assert out.is_empty()
+    list_guides(d.buf, 1, 0, mut out)
+    list_guides(d.buf, 4, 0, mut out)
+    assert out.is_empty()
+}
+
 test "moving down through a short line comes back to the same column" {
     let d = doc("abcdef\nab\nabcdef", 80)
     d.move_to(5, false)
@@ -94,6 +145,90 @@ test "a reload keeps the caret with the words around it" {
     assert !d.buf.dirty()
     d.undo(false)
     assert d.buf.text == "zero one two three"
+}
+
+fn plain(text: str) -> Doc { Doc.of("/p/x.txt", text.clone(), .None, 80) }
+
+test "Shift+Enter starts the next list item" {
+    let d = doc("- one\n  - two", 80)
+    d.move_to(5, false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n- \n  - two"
+    assert d.caret == 8
+    d.type_text("mid")
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n- mid\n  - two\n  - "
+    assert d.caret == d.buf.text.len()
+
+    let d = doc("1. one", 80)
+    d.move_to(6, false)
+    d.new_line(true)
+    assert d.buf.text == "1. one\n2. "
+    assert doc("3) x", 80).buf.lines.len() == 1
+    let d = doc("3) x", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "3) x\n4) "
+    let d = doc("999999999. x", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "999999999. x\n1000000000. "
+
+    let d = doc("- [x] done", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "- [x] done\n- [ ] "
+    let d = doc("    * deep", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "    * deep\n    * "
+}
+
+test "Shift+Enter splits an item, and undo brings it back in one step" {
+    let d = doc("- one two", 80)
+    d.move_to(6, false)
+    d.new_line(true)
+    assert d.buf.text == "- one \n- two"
+    assert d.caret == 9
+    d.undo(false)
+    assert d.buf.text == "- one two"
+    assert d.caret == 6
+}
+
+test "Shift+Enter on an empty item removes its marker" {
+    let d = doc("- one\n-   ", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n"
+    assert d.caret == 6
+    assert !d.has_selection()
+    d.undo(false)
+    assert d.buf.text == "- one\n-   "
+    let d = doc("- one\n  - ", 80)
+    d.move_to(d.buf.text.len(), false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n  "
+}
+
+test "Shift+Enter leaves other lines alone" {
+    let d = doc("- one", 80)
+    d.move_to(1, false)
+    d.new_line(true)
+    assert d.buf.text == "-\n one"
+    d.move_to(d.buf.text.len(), false)
+    d.new_line()
+    assert d.buf.text == "-\n one\n "
+
+    let d = doc("```\n- one\n```", 80)
+    d.move_to(9, false)
+    d.new_line(true)
+    assert d.buf.text == "```\n- one\n\n```"
+
+    let d = plain("- one")
+    d.move_to(5, false)
+    d.new_line(true)
+    assert d.buf.text == "- one\n"
 }
 
 test "find goes round and ignores case" {

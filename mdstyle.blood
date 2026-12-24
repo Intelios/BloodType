@@ -246,6 +246,56 @@ priv fn bullet_len_bytes(bytes: [u8], at: u64, to: u64) -> u64 {
     i + 1 - at
 }
 
+/// The list item on the line `from..to`: where its marker starts and how long it is, counting the
+/// space after it and a task box. `None` for any other line.
+fn list_item(s: str, from: u64, to: u64) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let at = skip_spaces_bytes(bytes, from, to)
+    let n = bullet_len_bytes(bytes, at, to)
+    if n == 0 { return .None }
+    .Some((at, n))
+}
+
+/// The marker for the item after one whose marker is `marker`: the next number, or the same bullet
+/// with an empty task box.
+fn next_item(marker: str) -> str {
+    let bytes: [u8] = marker
+    let digits: u64 = 0
+    while digits < marker.len() && bytes[digits] >= '0' && bytes[digits] <= '9' { digits += 1 }
+    if digits == 0 { return "${marker[0..1]} ${if marker.contains("[") { "[ ] " } else { "" }}" }
+    // At most nine digits, so this can't run out of room.
+    let num: u64 = 0
+    for i in 0..digits { num = num * 10 + (bytes[i] - '0').to_u64() }
+    return "${num + 1}${marker[digits..digits + 1]} "
+}
+
+/// Fills `out` with the column of every list item that encloses the indented item on `line`, nearest
+/// first. Blank lines and indented lines that aren't items don't end a list; a line at the left edge
+/// that isn't an item does. Only the 64 lines above are looked at.
+fn list_guides(b: TextBuf, line: u64, fence: u16, mut out: Vec<u64>) {
+    out.clear()
+    if fence != 0 { return }
+    let s = b.text
+    let start = b.lines[line]
+    let .Some((at, _)) = list_item(s, start, b.line_end(line)) else { return }
+    if at == start { return }
+    let bytes: [u8] = s
+    let own = cells(s, start, at)
+    let i = line
+    while i > 0 && line - i < 64 {
+        i -= 1
+        let from = b.lines[i]
+        let to = b.line_end(i)
+        let mark = skip_spaces_bytes(bytes, from, to)
+        if mark == to { continue }
+        let depth = cells(s, from, mark)
+        if bullet_len_bytes(bytes, mark, to) > 0 {
+            if depth < own && (out.is_empty() || depth < out[out.len() - 1]) { out.push(depth) }
+            if depth == 0 { break }
+        } else if depth == 0 { break }
+    }
+}
+
 /// Whether the line is only `---`, `***` or `___`.
 priv fn is_rule_bytes(bytes: [u8], at: u64, to: u64) -> bool {
     if at >= to { return false }
