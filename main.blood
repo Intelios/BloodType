@@ -42,6 +42,8 @@ struct App {
     touched: bool = false
     saved_at: u64 = 0
     saved: str = ""
+    /// Resolved path to the user's global gitignore file, if any.
+    global_ignore: str = ""
     open: bool = true
 }
 
@@ -86,14 +88,14 @@ fn App.enter_project(mut app: App) needs { Sys } {
 fn App.files_changed(mut app: App) needs { Sys } {
     if !app.m.has_project() { return }
     let p = app.m.active
-    if app.m.projects[p].refresh_tree() { app.m.dirty = true; app.icons_dirty = true }
+    if app.m.projects[p].refresh_tree(app.global_ignore) { app.m.dirty = true; app.icons_dirty = true }
     for i in 0..app.m.projects[p].docs.len() { if app.m.projects[p].docs[i].catch_up() { app.m.dirty = true } }
 }
 
 fn App.tree_row(mut app: App, i: u64) needs { Sys } {
     if !app.m.has_project() || i >= app.m.projects[app.m.active].tree.len() { return }
     app.m.projects[app.m.active].selected = app.m.projects[app.m.active].tree[i].path.clone()
-    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i); app.icons_dirty = true }
+    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i, app.global_ignore); app.icons_dirty = true }
     else { app.open_file(app.m.projects[app.m.active].selected, true) }
     app.m.dirty = true
     app.touched = true
@@ -108,7 +110,16 @@ fn App.open_file(mut app: App, path: str, preview: bool) needs { Sys } {
 }
 
 fn App.save_doc(mut app: App, p: u64, i: u64) needs { Sys } {
-    app.report(app.m.projects[p].docs[i].save())
+    let err = app.m.projects[p].docs[i].save()
+    let ok = err is .None
+    app.report(err)
+    if ok && !app.m.projects[p].docs[i].conflict {
+        let name = app.m.projects[p].docs[i].name
+        if name == ".gitignore" || name == "exclude" {
+            app.m.projects[p].git_ready = false
+            if p == app.m.active { app.files_changed() }
+        }
+    }
     app.m.dirty = true
 }
 
@@ -639,7 +650,8 @@ fn open_app() -> Option<App> needs { Sys } {
         if !path.starts_with("/") { continue }
         if m.project_at(path) is .Some(i) { m.active = i } else { m.add_project(path); m.active = m.projects.len() - 1 }
     }
-    .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new() })
+    let global_ignore = resolve_global_ignore()
+    .Some(App { m: move m, sh: move sh, scene: move scene, tracker: ui.terminal.InputTracker.new(), global_ignore: move global_ignore })
 }
 
 fn start() -> u8 needs { Sys, HostPost, std.tasks.Tasks } {

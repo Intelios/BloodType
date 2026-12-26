@@ -203,14 +203,15 @@ fn App.ready_icons(mut app: App) needs { Sys } {
     for name in want { app.need_icon(name) }
 }
 
-fn draw_icon(m: Model, mut v: ui.View<Msg>, name: str) {
+fn draw_icon(m: Model, mut v: ui.View<Msg>, name: str, style: ui.StyleId = ui.StyleId.none()) {
     let size = ui.Size { w: ICON_PT, h: ICON_PT }
     let id = m.icons.get(name) ?? ui.ImageId.none()
-    if id.is_none() { v.spacer("icon", .Fixed { pt: ICON_PT }, .Fixed { pt: ICON_PT }) } else { v.image("icon", size, id) }
+    if id.is_none() { v.spacer("icon", .Fixed { pt: ICON_PT }, .Fixed { pt: ICON_PT }) }
+    else { v.image_styled("icon", size, id, style) }
 }
 
-fn draw_symbol(m: Model, mut v: ui.View<Msg>, key: str, sym_key: str, box_pt: f32) {
+fn draw_symbol(m: Model, mut v: ui.View<Msg>, key: str, sym_key: str, box_pt: f32, style: ui.StyleId = ui.StyleId.none()) {
     let id = m.icons.get(sym_key) ?? ui.ImageId.none()
     if id.is_none() { v.spacer(key, .Fixed { pt: box_pt }, .Fixed { pt: box_pt }) }
-    else { v.image(key, ui.Size { w: box_pt, h: box_pt }, id) }
+    else { v.image_styled(key, ui.Size { w: box_pt, h: box_pt }, id, style) }
 }

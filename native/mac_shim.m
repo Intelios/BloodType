@@ -67,7 +67,12 @@ void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
 static bool is_git_internal_path(const char *path) {
     if (!path) return false;
     const char *hit = strstr(path, "/.git");
-    return hit && (hit[5] == '\0' || hit[5] == '/');
+    if (!hit) return false;
+    const char *rest = hit + 5;
+    // Allow /.git (index, config) and /.git/info (exclude) so staging or exclude edits refresh the tree.
+    if (rest[0] == '\0' || (rest[0] == '/' && rest[1] == '\0')) return false;
+    if (strcmp(rest, "/info") == 0 || strcmp(rest, "/info/") == 0) return false;
+    return rest[0] == '/';
 }
 
 static void files_changed(ConstFSEventStreamRef s, void *x, size_t n, void *p, const FSEventStreamEventFlags *f, const FSEventStreamEventId *i) {

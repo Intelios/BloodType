@@ -7,7 +7,9 @@ struct Node {
     name: str
     depth: u64
     is_dir: bool
+    is_symlink: bool = false
     open: bool = false
+    ignored: bool = false
     /// Pre-resolved icon name for this node, avoiding repeated table lookups per frame.
     icon_name: str = ""
 }
@@ -40,13 +42,14 @@ fn read_folder(dir: str, depth: u64) -> Vec<Node> needs { std.sys.Fs } {
         if hidden_name(e.name) { continue }
         let path = std.path.join(dir, e.name)
         // A link to a folder opens like a folder.
+        let is_symlink = e.kind is .Symlink
         let is_dir = match e.kind {
             .Dir => true
             .Symlink => try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { std.sys.IoError { .. } => false }
             _ => false
         }
         let icon_name = if is_dir { folder_icon(e.name, false) } else { file_icon(e.name) }
-        out.push(Node { path: move path, name: move e.name, depth, is_dir, icon_name: move icon_name })
+        out.push(Node { path: move path, name: move e.name, depth, is_dir, is_symlink, icon_name: move icon_name })
     }
     out.sort_by(node_order)
     out
@@ -71,13 +74,32 @@ fn grow(mut into: Vec<Node>, dir: str, depth: u64, open: Set<str>) needs { std.s
 
 /// Reads the visible part of the tree again, keeping the same folders expanded.
 /// Returns whether anything changed.
-fn Project.refresh_tree(mut p: Project) -> bool needs { std.sys.Fs } {
+fn Project.refresh_tree(mut p: Project, global_ignore: str = "") -> bool needs { std.sys.Fs } {
     let open: Set<str> = Set.new()
     for n in p.tree { if n.open { let _ = open.insert(n.path.clone()) } }
     let next: Vec<Node> = Vec.with_capacity(p.tree.len())
     grow(mut next, p.path, 0, open)
-    let same = next.len() == p.tree.len()
-    if same { for i in 0..next.len() { if next[i].path != p.tree[i].path || next[i].is_dir != p.tree[i].is_dir { same = false; break } } }
+    let same_struct = next.len() == p.tree.len()
+    if same_struct {
+        for i in 0..next.len() {
+            if next[i].path != p.tree[i].path || next[i].is_dir != p.tree[i].is_dir
+                || next[i].is_symlink != p.tree[i].is_symlink || next[i].open != p.tree[i].open {
+                same_struct = false
+                break
+            }
+        }
+    }
+    let (stamp, cacheable) = git_inputs_stamp(p.path, next, global_ignore)
+    if same_struct && cacheable && p.git_ready && stamp == p.git_stamp { return false }
+    mark_tree_ignored(p.path, mut next, global_ignore)
+    p.git_stamp = stamp
+    p.git_ready = true
+    let same = same_struct
+    if same {
+        for i in 0..next.len() {
+            if next[i].ignored != p.tree[i].ignored { same = false; break }
+        }
+    }
     if !same {
         p.tree = move next
         p.tree_rev += 1
@@ -86,7 +108,7 @@ fn Project.refresh_tree(mut p: Project) -> bool needs { std.sys.Fs } {
 }
 
 /// Expands or collapses the folder on line `i`.
-fn Project.toggle_folder(mut p: Project, i: u64) needs { std.sys.Fs } {
+fn Project.toggle_folder(mut p: Project, i: u64, global_ignore: str = "") needs { std.sys.Fs } {
     if i >= p.tree.len() || !p.tree[i].is_dir { return }
     let depth = p.tree[i].depth
     let end = i + 1
@@ -94,7 +116,11 @@ fn Project.toggle_folder(mut p: Project, i: u64) needs { std.sys.Fs } {
     let opening = !p.tree[i].open
     p.tree[i].open = opening
     p.tree[i].icon_name = folder_icon(p.tree[i].name, opening)
-    let children = if opening { read_folder(p.tree[i].path, depth + 1) } else { [] }
+    let children = if opening {
+        let kids = read_folder(p.tree[i].path, depth + 1)
+        mark_children_ignored(p.path, p.tree, i, mut kids, global_ignore)
+        move kids
+    } else { [] }
     let next: Vec<Node> = Vec.with_capacity(p.tree.len() - (end - i - 1) + children.len())
     let k: u64 = 0
     for node in move std.mem.replace(mut p.tree, []) {
@@ -104,6 +130,7 @@ fn Project.toggle_folder(mut p: Project, i: u64) needs { std.sys.Fs } {
     }
     p.tree = move next
     p.tree_rev += 1
+    p.git_ready = false
 }
 
 /// The folder a new file belongs in: the selected folder, or the one holding the selected file.

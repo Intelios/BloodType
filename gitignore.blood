@@ -1,0 +1,357 @@
+/// Gitignore evaluation for the file tree, built on Blood's pure `git.index` and `walk.Ignore`.
+/// No subprocesses and no retained memory: the index and rule stack live only for the refresh pass.
+namespace bloodtype
+
+/// Resolves the user's global gitignore file (`core.excludesFile`, XDG, or `~/.config/git/ignore`).
+fn resolve_global_ignore() -> str needs { std.sys.Fs, std.sys.Env } {
+    walk.resolve_global_ignore_env() ?? ""
+}
+
+@inline
+@overflow(wrap)
+priv fn gi_mix_u64(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9E37_79B9_7F4A_7C15
+    v ^ (v >> 31)
+}
+
+@inline
+@overflow(wrap)
+priv fn gi_mix_str(h: u64, s: str) -> u64 {
+    let bytes: [u8] = s
+    let out = gi_mix_u64(h, bytes.len)
+    for b in bytes { out = (out ^ b.to_u64()) * 0x0100_0000_01B3 }
+    out
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '/' { n -= 1 }
+    if n == s.len() { s.clone() } else { s[0..n].clone() }
+}
+
+priv fn join_rel(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() } else { "${base}/${name}" }
+}
+
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+/// Reads `[core] ignorecase` from `<common_dir>/config` so case-insensitive macOS repos match Git.
+priv fn read_core_ignorecase(common_dir: str) -> bool needs { std.sys.Fs } {
+    let cfg_path = std.path.join(common_dir, "config")
+    let raw = match walk.read_ignore_file_fs(cfg_path) {
+        walk.IgnoreRead.Ok { data } => move data
+        _ => return false
+    }
+    let bytes = raw.view_of()
+    let n = bytes.len
+    let in_core = false
+    let result = false
+    let i: u64 = 0
+    while i < n {
+        let end = std.bytes.find_byte(bytes, i, n, '\n')
+        let lo = i
+        while lo < end && is_ascii_space(bytes[lo]) { lo += 1 }
+        if lo < end && bytes[lo] != '#' && bytes[lo] != ';' {
+            if bytes[lo] == '[' {
+                let close = std.bytes.find_byte(bytes, lo + 1, end, ']')
+                if close < end {
+                    let s0 = lo + 1
+                    let s1 = close
+                    while s0 < s1 && is_ascii_space(bytes[s0]) { s0 += 1 }
+                    while s1 > s0 && is_ascii_space(bytes[s1 - 1]) { s1 -= 1 }
+                    in_core = std.bytes.eq_ignore_ascii_case(bytes[s0..s1], 0, s1 - s0, "core")
+                }
+            } else if in_core {
+                let eq = std.bytes.find_byte(bytes, lo, end, '=')
+                if eq < end {
+                    let k1 = eq
+                    while k1 > lo && is_ascii_space(bytes[k1 - 1]) { k1 -= 1 }
+                    if std.bytes.eq_ignore_ascii_case(bytes[lo..k1], 0, k1 - lo, "ignorecase") {
+                        let v0 = eq + 1
+                        let v1 = end
+                        for c in v0..end {
+                            if bytes[c] == '#' || bytes[c] == ';' { v1 = c; break }
+                        }
+                        while v0 < v1 && is_ascii_space(bytes[v0]) { v0 += 1 }
+                        while v1 > v0 && is_ascii_space(bytes[v1 - 1]) { v1 -= 1 }
+                        let val = bytes[v0..v1]
+                        if std.bytes.eq_ignore_ascii_case(val, 0, val.len, "true")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "yes")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "on")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "1") {
+                            result = true
+                        } else if std.bytes.eq_ignore_ascii_case(val, 0, val.len, "false")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "no")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "off")
+                            || std.bytes.eq_ignore_ascii_case(val, 0, val.len, "0") {
+                            result = false
+                        }
+                    }
+                }
+            }
+        }
+        i = if end < n { end + 1 } else { n }
+    }
+    result
+}
+
+priv fn load_ignore_file(path: str, base: str, tier: walk.Tier, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if walk.read_ignore_file_fs(path) is walk.IgnoreRead.Ok { data } {
+        ig.add_bytes_tiered(base, walk.BaseKind.UnderRoot, data.view_of(), tier)
+    }
+}
+
+/// Transient Git state for a single tree refresh or folder expansion.
+priv struct GitIgnore {
+    repo: git.Repo
+    ix: git.index.Index
+    ig: walk.Ignore
+    /// Project folder relative to `repo.root` (no trailing `/`; `""` at repo root).
+    root_rel: str
+    /// True when an ancestor ignore rule matches the project folder itself.
+    root_rule_ignored: bool
+}
+
+priv fn resolve_repo(project_path: str) -> Option<git.Repo> needs { std.sys.Fs } {
+    try {
+        .Some(git.index.resolve(project_path)?)
+    } catch {
+        git.index.Error.NotARepo => .None
+        git.index.Error.BadGitFile => .None
+        git.index.Error.TooShort { .. } => .None
+        git.index.Error.BadMagic => .None
+        git.index.Error.UnsupportedVersion { .. } => .None
+        git.index.Error.Truncated { .. } => .None
+        git.index.Error.BadEntry { .. } => .None
+        git.index.Error.BadPath { .. } => .None
+        git.index.Error.BadExtension { .. } => .None
+        git.index.Error.BadChecksum { .. } => .None
+        git.index.Error.UnsupportedExtension { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn open_repo_and_index(project_path: str) -> Option<(git.Repo, git.index.Index)> needs { std.sys.Fs } {
+    let opened: Option<(git.Repo, git.index.Index)> = try {
+        .Some(git.index.open_with(project_path, git.index.Options.all())?)
+    } catch {
+        git.index.Error.NotARepo => return .None
+        git.index.Error.BadGitFile => return .None
+        std.sys.IoError { .. } => return .None
+        git.index.Error.TooShort { .. } => .None
+        git.index.Error.BadMagic => .None
+        git.index.Error.UnsupportedVersion { .. } => .None
+        git.index.Error.Truncated { .. } => .None
+        git.index.Error.BadEntry { .. } => .None
+        git.index.Error.BadPath { .. } => .None
+        git.index.Error.BadExtension { .. } => .None
+        git.index.Error.BadChecksum { .. } => .None
+        git.index.Error.UnsupportedExtension { .. } => .None
+    }
+    if opened is .Some(pair) { return .Some(pair) }
+    // Unsupported index extension or transient mid-write parse failure: keep `.gitignore` working.
+    let .Some(repo) = resolve_repo(project_path) else { return .None }
+    .Some((move repo, git.index.Index.empty()))
+}
+
+priv fn GitIgnore.open(project_path: str, global_ignore: str) -> Option<GitIgnore> needs { std.sys.Fs } {
+    let .Some((repo, ix)) = open_repo_and_index(project_path) else { return .None }
+    if repo.bare { return .None }
+    let ig = walk.Ignore.empty()
+    if read_core_ignorecase(repo.common_dir) { ig.set_fold(walk.CaseMode.Insensitive) }
+    load_ignore_file(global_ignore, "", walk.Tier.Global, mut ig)
+    load_ignore_file(std.path.join(std.path.join(repo.common_dir, "info"), "exclude"), "", walk.Tier.Exclude, mut ig)
+    load_ignore_file(std.path.join(repo.root, ".gitignore"), "", walk.Tier.Gitignore, mut ig)
+    let root_rel = trim_trailing_slash(repo.prefix)
+    let rule_ignored = false
+    if !root_rel.is_empty() {
+        let pos: u64 = 0
+        let n = root_rel.len()
+        while pos < n {
+            let next = std.bytes.find_byte(root_rel, pos, n, '/')
+            let seg = root_rel[0..next].clone()
+            if !rule_ignored && ig.ignored(seg, walk.EntryKind.Dir) { rule_ignored = true }
+            if !rule_ignored {
+                load_ignore_file(std.path.join(std.path.join(repo.root, seg), ".gitignore"), seg, walk.Tier.Gitignore, mut ig)
+            }
+            pos = if next < n { next + 1 } else { n }
+        }
+    }
+    .Some(GitIgnore { repo: move repo, ix: move ix, ig: move ig, root_rel: move root_rel, root_rule_ignored: rule_ignored })
+}
+
+priv fn GitIgnore.is_tracked(g: GitIgnore, rel: str, is_dir: bool, is_symlink: bool) -> bool {
+    let rb: [u8] = rel
+    if is_dir && !is_symlink {
+        g.ix.has_dir_prefix(rb) || (g.ix.find(rb) is .Some(_))
+    } else {
+        g.ix.find(rb) is .Some(_)
+    }
+}
+
+/// Returns `(ignored, rule_ignored)` for one entry relative to `repo.root`.
+priv fn GitIgnore.check(g: GitIgnore, rel: str, is_dir: bool, is_symlink: bool, parent_rule_ignored: bool) -> (bool, bool) {
+    let kind = if is_dir && !is_symlink { walk.EntryKind.Dir } else { walk.EntryKind.File }
+    let rule_ignored = parent_rule_ignored || g.ig.ignored(rel, kind)
+    if !rule_ignored { return (false, false) }
+    let tracked = g.is_tracked(rel, is_dir, is_symlink)
+    (!tracked, true)
+}
+
+priv struct DirFrame {
+    /// Depth of the folder owning this frame, or `std.u64.MAX` for the project root.
+    depth: u64
+    rel: str
+    rule_ignored: bool
+    /// False when all children inherit `inherit_ignored` directly (ignored subtree with no
+    /// tracked descendants, or inside a symlinked directory).
+    check_children: bool
+    inherit_ignored: bool
+    mark: (u64, u64)
+}
+
+/// Marks `Node.ignored` for every visible node in `tree` in one top-down pass.
+fn mark_tree_ignored(project_path: str, mut tree: Vec<Node>, global_ignore: str) needs { std.sys.Fs } {
+    if tree.is_empty() { return }
+    let .Some(g) = GitIgnore.open(project_path, global_ignore) else { return }
+    let root_has_tracked = if !g.root_rule_ignored { true }
+        else if g.root_rel.is_empty() { !g.ix.is_empty() }
+        else { g.ix.has_dir_prefix(g.root_rel) }
+    let frames: Vec<DirFrame> = Vec.with_capacity(8)
+    frames.push(DirFrame {
+        depth: std.u64.MAX
+        rel: g.root_rel.clone()
+        rule_ignored: g.root_rule_ignored
+        check_children: !g.root_rule_ignored || root_has_tracked
+        inherit_ignored: g.root_rule_ignored && !root_has_tracked
+        mark: g.ig.mark()
+    })
+    for i in 0..tree.len() {
+        let d = tree[i].depth
+        while frames.len() > 1 && frames[frames.len() - 1].depth >= d {
+            let popped = frames.pop() catch { std.NotFound { .. } => break }
+            g.ig.rewind(popped.mark)
+        }
+        let ti = frames.len() - 1
+        if !frames[ti].check_children {
+            let inh = frames[ti].inherit_ignored
+            let parent_ri = frames[ti].rule_ignored
+            tree[i].ignored = inh
+            if tree[i].open {
+                frames.push(DirFrame { depth: d, rel: "", rule_ignored: parent_ri, check_children: false, inherit_ignored: inh, mark: g.ig.mark() })
+            }
+            continue
+        }
+        let rel = join_rel(frames[ti].rel, tree[i].name)
+        let (ignored, rule_ignored) = g.check(rel, tree[i].is_dir, tree[i].is_symlink, frames[ti].rule_ignored)
+        tree[i].ignored = ignored
+        if tree[i].open {
+            let mark = g.ig.mark()
+            if tree[i].is_symlink {
+                frames.push(DirFrame { depth: d, rel: "", rule_ignored: ignored, check_children: false, inherit_ignored: ignored, mark })
+            } else if ignored {
+                frames.push(DirFrame { depth: d, rel: "", rule_ignored: true, check_children: false, inherit_ignored: true, mark })
+            } else {
+                if !rule_ignored {
+                    load_ignore_file(std.path.join(tree[i].path, ".gitignore"), rel, walk.Tier.Gitignore, mut g.ig)
+                }
+                frames.push(DirFrame { depth: d, rel: move rel, rule_ignored, check_children: true, inherit_ignored: false, mark })
+            }
+        }
+    }
+}
+
+/// Marks `Node.ignored` on the newly read `children` of `tree[parent_ix]`.
+fn mark_children_ignored(project_path: str, tree: Vec<Node>, parent_ix: u64, mut children: Vec<Node>, global_ignore: str) needs { std.sys.Fs } {
+    if children.is_empty() || parent_ix >= tree.len() { return }
+    if tree[parent_ix].ignored {
+        for child in mut children { child.ignored = true }
+        return
+    }
+    if tree[parent_ix].is_symlink { return }
+    // Collect ancestor chain from `parent_ix` up to depth 0.
+    let chain: Vec<u64> = []
+    let cur = parent_ix
+    chain.push(cur)
+    let need = tree[cur].depth
+    while need > 0 && cur > 0 {
+        cur -= 1
+        if tree[cur].depth < need {
+            if tree[cur].is_symlink { return }
+            chain.push(cur)
+            need = tree[cur].depth
+        }
+    }
+    let .Some(g) = GitIgnore.open(project_path, global_ignore) else { return }
+    let rel = g.root_rel.clone()
+    let rule_ignored = g.root_rule_ignored
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let idx = chain[k]
+        rel = join_rel(rel, tree[idx].name)
+        if !rule_ignored && g.ig.ignored(rel, walk.EntryKind.Dir) { rule_ignored = true }
+        if !rule_ignored {
+            load_ignore_file(std.path.join(tree[idx].path, ".gitignore"), rel, walk.Tier.Gitignore, mut g.ig)
+        }
+    }
+    for child in mut children {
+        let child_rel = join_rel(rel, child.name)
+        let (ignored, _) = g.check(child_rel, child.is_dir, child.is_symlink, rule_ignored)
+        child.ignored = ignored
+    }
+}
+
+priv fn mix_stat(h: u64, path: str, mut real_fs: bool) -> u64 needs { std.sys.Fs } {
+    if path.is_empty() { return gi_mix_u64(h, 0) }
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => .None }
+    match st {
+        .None => gi_mix_u64(h, 1)
+        .Some(s) => {
+            if s.mode == 0u16 { real_fs = false }
+            let out = gi_mix_u64(h, 2)
+            out = gi_mix_u64(out, s.modified.ns.to_u64())
+            out = gi_mix_u64(out, s.changed.ns.to_u64())
+            out = gi_mix_u64(out, s.len)
+            gi_mix_u64(out, s.inode)
+        }
+    }
+}
+
+/// Fingerprints every Git input that affects `tree`'s ignored flags.
+/// Returns `(stamp, cacheable)`; `cacheable` is false on virtual `MemFs` layers (`mode == 0`).
+fn git_inputs_stamp(project_path: str, tree: Vec<Node>, global_ignore: str) -> (u64, bool) needs { std.sys.Fs } {
+    let real_fs = true
+    let _ = mix_stat(0, project_path, mut real_fs)
+    let .Some(repo) = resolve_repo(project_path) else { return (1, real_fs) }
+    if repo.bare { return (2, real_fs) }
+    let h: u64 = 0x3C6E_F372_FE94_F82B
+    h = gi_mix_str(h, repo.root)
+    h = gi_mix_str(h, repo.git_dir)
+    h = gi_mix_str(h, repo.common_dir)
+    h = gi_mix_str(h, repo.prefix)
+    h = mix_stat(h, repo.index_path(), mut real_fs)
+    h = mix_stat(h, std.path.join(std.path.join(repo.common_dir, "info"), "exclude"), mut real_fs)
+    h = mix_stat(h, std.path.join(repo.common_dir, "config"), mut real_fs)
+    h = mix_stat(h, global_ignore, mut real_fs)
+    h = mix_stat(h, std.path.join(repo.root, ".gitignore"), mut real_fs)
+    let root_rel = trim_trailing_slash(repo.prefix)
+    if !root_rel.is_empty() {
+        let pos: u64 = 0
+        let n = root_rel.len()
+        while pos < n {
+            let next = std.bytes.find_byte(root_rel, pos, n, '/')
+            let seg = root_rel[0..next].clone()
+            h = mix_stat(h, std.path.join(std.path.join(repo.root, seg), ".gitignore"), mut real_fs)
+            pos = if next < n { next + 1 } else { n }
+        }
+    }
+    for n in tree {
+        if n.open && !n.is_symlink {
+            h = gi_mix_str(h, n.path)
+            h = mix_stat(h, std.path.join(n.path, ".gitignore"), mut real_fs)
+        }
+    }
+    (h, real_fs)
+}

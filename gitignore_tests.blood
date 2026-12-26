@@ -1,0 +1,264 @@
+/// Tests for gitignore dimming in the file tree.
+namespace bloodtype
+
+priv fn is_ignored(p: Project, path: str) -> bool {
+    for n in p.tree { if n.path == path { return n.ignored } }
+    false
+}
+
+priv fn index_of(p: Project, path: str) -> u64 {
+    for i in 0..p.tree.len() { if p.tree[i].path == path { return i } }
+    std.u64.MAX
+}
+
+priv fn run_git(dir: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, dir)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "gitignore dims ignored files and folders while keeping normal and negated items bright" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/build")?
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "/build/\n*.log\n!keep.log\n/ideas.md\n")?
+        std.sys.write_text("/repo/build/app.o", "x")?
+        std.sys.write_text("/repo/src/main.blood", "x")?
+        std.sys.write_text("/repo/debug.log", "x")?
+        std.sys.write_text("/repo/keep.log", "x")?
+        std.sys.write_text("/repo/ideas.md", "x")?
+        std.sys.write_text("/repo/notes.md", "x")?
+
+        let p = Project.at("/repo")
+        assert p.refresh_tree()
+        assert is_ignored(p, "/repo/build")
+        assert !is_ignored(p, "/repo/src")
+        assert !is_ignored(p, "/repo/.gitignore")
+        assert is_ignored(p, "/repo/debug.log")
+        assert !is_ignored(p, "/repo/keep.log")
+        assert is_ignored(p, "/repo/ideas.md")
+        assert !is_ignored(p, "/repo/notes.md")
+    }
+}
+
+test "expanding an ignored folder marks all descendants ignored, even with negation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/build/sub")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "build/\n!build/keep.txt\n")?
+        std.sys.write_text("/repo/build/keep.txt", "x")?
+        std.sys.write_text("/repo/build/sub/a.o", "x")?
+
+        let p = Project.at("/repo")
+        let _ = p.refresh_tree()
+        assert is_ignored(p, "/repo/build")
+        // Expand via toggle_folder
+        p.toggle_folder(index_of(p, "/repo/build"))
+        assert is_ignored(p, "/repo/build/keep.txt")
+        assert is_ignored(p, "/repo/build/sub")
+        p.toggle_folder(index_of(p, "/repo/build/sub"))
+        assert is_ignored(p, "/repo/build/sub/a.o")
+        // Refresh keeps the same ignored flags
+        assert !p.refresh_tree()
+        assert is_ignored(p, "/repo/build/keep.txt")
+        assert is_ignored(p, "/repo/build/sub/a.o")
+    }
+}
+
+test "nested .gitignore overrides parent rules and stays scoped to its subtree" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/docs/drafts")?
+        std.sys.Fs.make_dir_all("/repo/other")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "*.log\n")?
+        std.sys.write_text("/repo/docs/.gitignore", "!important.log\ndrafts/\n")?
+        std.sys.write_text("/repo/docs/important.log", "x")?
+        std.sys.write_text("/repo/docs/tmp.log", "x")?
+        std.sys.write_text("/repo/docs/drafts/a.md", "x")?
+        std.sys.write_text("/repo/other/important.log", "x")?
+        std.sys.write_text("/repo/other/drafts.txt", "x")?
+
+        let p = Project.at("/repo")
+        let _ = p.refresh_tree()
+        p.toggle_folder(index_of(p, "/repo/docs"))
+        p.toggle_folder(index_of(p, "/repo/other"))
+        assert !is_ignored(p, "/repo/docs/important.log")
+        assert is_ignored(p, "/repo/docs/tmp.log")
+        assert is_ignored(p, "/repo/docs/drafts")
+        assert is_ignored(p, "/repo/other/important.log")
+        assert !is_ignored(p, "/repo/other/drafts.txt")
+        // Full refresh produces identical results (verifying mark/rewind scoping)
+        assert !p.refresh_tree()
+        assert !is_ignored(p, "/repo/docs/important.log")
+        assert is_ignored(p, "/repo/other/important.log")
+    }
+}
+
+test "global ignore, .git/info/exclude, and .gitignore follow Git precedence" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git/info")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/global_ignore", "*.global\n*.override\n")?
+        std.sys.write_text("/repo/.git/info/exclude", "*.excl\n!a.override\n")?
+        std.sys.write_text("/repo/.gitignore", "!b.excl\n")?
+        std.sys.write_text("/repo/x.global", "x")?
+        std.sys.write_text("/repo/a.override", "x")?
+        std.sys.write_text("/repo/a.excl", "x")?
+        std.sys.write_text("/repo/b.excl", "x")?
+
+        let p = Project.at("/repo")
+        let _ = p.refresh_tree("/global_ignore")
+        assert is_ignored(p, "/repo/x.global")
+        assert !is_ignored(p, "/repo/a.override")
+        assert is_ignored(p, "/repo/a.excl")
+        assert !is_ignored(p, "/repo/b.excl")
+    }
+}
+
+test "subfolder opened inside a git repo respects ancestor .gitignore" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/apps/web/dist")?
+        std.sys.Fs.make_dir_all("/repo/ignored_dir")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "*.tmp\n/apps/web/dist/\nignored_dir/\n")?
+        std.sys.write_text("/repo/apps/web/a.tmp", "x")?
+        std.sys.write_text("/repo/apps/web/index.ts", "x")?
+        std.sys.write_text("/repo/apps/web/dist/out.js", "x")?
+        std.sys.write_text("/repo/ignored_dir/file.txt", "x")?
+
+        let p = Project.at("/repo/apps/web")
+        let _ = p.refresh_tree()
+        assert is_ignored(p, "/repo/apps/web/a.tmp")
+        assert !is_ignored(p, "/repo/apps/web/index.ts")
+        assert is_ignored(p, "/repo/apps/web/dist")
+
+        // Opening directly inside an ignored subfolder dims everything untracked inside it
+        let p2 = Project.at("/repo/ignored_dir")
+        let _ = p2.refresh_tree()
+        assert is_ignored(p2, "/repo/ignored_dir/file.txt")
+    }
+}
+
+test "non-git folder dims nothing even with a .gitignore present" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/plain/build")?
+        std.sys.write_text("/plain/.gitignore", "build/\n*.log\n")?
+        std.sys.write_text("/plain/debug.log", "x")?
+
+        let p = Project.at("/plain")
+        let _ = p.refresh_tree()
+        assert !is_ignored(p, "/plain/build")
+        assert !is_ignored(p, "/plain/debug.log")
+    }
+}
+
+test "editing .gitignore refreshes ignored flags and bumps tree_rev" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.gitignore", "aaa.txt\n")?
+        std.sys.write_text("/repo/aaa.txt", "x")?
+        std.sys.write_text("/repo/bbb.txt", "x")?
+
+        let p = Project.at("/repo")
+        let _ = p.refresh_tree()
+        let rev0 = p.tree_rev
+        assert is_ignored(p, "/repo/aaa.txt")
+        assert !is_ignored(p, "/repo/bbb.txt")
+
+        // Same-length edit to .gitignore still triggers a refresh
+        std.sys.write_text("/repo/.gitignore", "bbb.txt\n")?
+        assert p.refresh_tree()
+        assert p.tree_rev == rev0 + 1
+        assert !is_ignored(p, "/repo/aaa.txt")
+        assert is_ignored(p, "/repo/bbb.txt")
+    }
+}
+
+test "core.ignorecase folds .gitignore matching" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/build")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/repo/.git/config", "[core]\n\tignorecase = true\n")?
+        std.sys.write_text("/repo/.gitignore", "Build/\n*.LOG\n")?
+        std.sys.write_text("/repo/app.log", "x")?
+        std.sys.write_text("/repo/keep.txt", "x")?
+
+        let p = Project.at("/repo")
+        let _ = p.refresh_tree()
+        assert is_ignored(p, "/repo/build")
+        assert is_ignored(p, "/repo/app.log")
+        assert !is_ignored(p, "/repo/keep.txt")
+    }
+}
+
+test "real git repo: tracked files override .gitignore, worktrees work, and stamp caches" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.FsSys, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bt_gitignore_")?
+        let root = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let repo = std.path.join(root, "main")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "build"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "secret"))?
+        run_git(repo, ["init", "-q"])?
+        run_git(repo, ["config", "user.email", "test@example.com"])?
+        run_git(repo, ["config", "user.name", "Test"])?
+        std.sys.write_text(std.path.join(repo, ".gitignore"), "build/\nsecret/\n*.log\n")?
+        std.sys.write_text(std.path.join(repo, "build/tracked.txt"), "kept")?
+        std.sys.write_text(std.path.join(repo, "build/a.o"), "obj")?
+        std.sys.write_text(std.path.join(repo, "secret/x.txt"), "sec")?
+        std.sys.write_text(std.path.join(repo, "tracked.log"), "kept")?
+        std.sys.write_text(std.path.join(repo, "ignored.log"), "ign")?
+        std.sys.write_text(std.path.join(repo, "untracked.md"), "note")?
+        run_git(repo, ["add", ".gitignore"])?
+        run_git(repo, ["add", "-f", "build/tracked.txt", "tracked.log"])?
+        run_git(repo, ["commit", "-q", "-m", "init"])?
+
+        let p = Project.at(repo)
+        assert p.refresh_tree()
+        // Directory with a force-tracked file is NOT ignored; pure ignored directory IS ignored
+        assert !is_ignored(p, std.path.join(repo, "build"))
+        assert is_ignored(p, std.path.join(repo, "secret"))
+        assert !is_ignored(p, std.path.join(repo, "tracked.log"))
+        assert is_ignored(p, std.path.join(repo, "ignored.log"))
+        assert !is_ignored(p, std.path.join(repo, "untracked.md"))
+        // Unchanged refresh hits the stamp fast-path
+        assert !p.refresh_tree()
+
+        // Expanding build/ shows tracked.txt bright and a.o greyed out
+        p.toggle_folder(index_of(p, std.path.join(repo, "build")))
+        assert !is_ignored(p, std.path.join(repo, "build/tracked.txt"))
+        assert is_ignored(p, std.path.join(repo, "build/a.o"))
+        // Full refresh preserves exact child states
+        assert !p.refresh_tree()
+        assert !is_ignored(p, std.path.join(repo, "build/tracked.txt"))
+        assert is_ignored(p, std.path.join(repo, "build/a.o"))
+
+        // Force-tracking ignored.log updates the index stamp and un-dims it on refresh
+        run_git(repo, ["add", "-f", "ignored.log"])?
+        assert p.refresh_tree()
+        assert !is_ignored(p, std.path.join(repo, "ignored.log"))
+
+        // Linked worktree (.git pointer file) respects .gitignore and .git/info/exclude
+        let wt = std.path.join(root, "wt")
+        run_git(repo, ["worktree", "add", "-q", "-b", "wt-branch", wt.clone()])?
+        std.sys.write_text(std.path.join(repo, ".git/info/exclude"), "*.excl\n")?
+        std.sys.write_text(std.path.join(wt, "work.excl"), "x")?
+        std.sys.write_text(std.path.join(wt, "wt.log"), "x")?
+        std.sys.write_text(std.path.join(wt, "plain.md"), "x")?
+        let pw = Project.at(wt)
+        assert pw.refresh_tree()
+        assert is_ignored(pw, std.path.join(wt, "work.excl"))
+        assert is_ignored(pw, std.path.join(wt, "wt.log"))
+        assert !is_ignored(pw, std.path.join(wt, "tracked.log"))
+        assert !is_ignored(pw, std.path.join(wt, "plain.md"))
+    }
+}

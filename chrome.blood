@@ -64,6 +64,7 @@ priv fn left_stamp(m: Model, a: Areas) -> u64 {
         h = mix_u64(h, n.depth)
         h = mix_bool(h, n.is_dir)
         h = mix_bool(h, n.open)
+        h = mix_bool(h, n.ignored)
         h = mix_u64(h, n.path.len())
     }
     h
@@ -242,6 +243,8 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
     let p = m.projects[m.active]
     let folder = text_style(mut v, m.look.text, UI_PT, ui.FACE_REGULAR)
     let file = text_style(mut v, m.look.muted, UI_PT, ui.FACE_REGULAR)
+    let ignored = text_style(mut v, m.look.ignored, UI_PT, ui.FACE_REGULAR)
+    let dim_icon = v.style(ui.Style { opacity: IGNORED_ICON_ALPHA })
     let plain = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
     let picked = v.style(ui.Style { bg: .Some(m.look.selected) })
     // Only lines on screen are drawn, so a folder of thousands costs the same as a small one.
@@ -266,13 +269,15 @@ fn draw_tree(m: Model, a: Areas, mut v: ui.View<Msg>) {
                 }
                 v.on_click(.TreeRow(i))
                 v.describe(if n.path == p.selected { ui.SELECTED } else { 0 }, n.name)
+                let icon_st = if n.ignored { dim_icon } else { ui.StyleId.none() }
                 if n.is_dir {
-                    draw_symbol(m, mut v, "arrow", if n.open { SYM_CHEV_DOWN } else { SYM_CHEV_RIGHT }, 12.0)
+                    draw_symbol(m, mut v, "arrow", if n.open { SYM_CHEV_DOWN } else { SYM_CHEV_RIGHT }, 12.0, icon_st)
                 } else {
                     v.spacer("arrow", .Fixed { pt: 12.0 }, .Fixed { pt: 1.0 })
                 }
-                draw_icon(m, mut v, n.icon())
-                v.text_box("name", n.name, .Fill, .Hug, if n.is_dir { folder } else { file })
+                draw_icon(m, mut v, n.icon(), icon_st)
+                let label_st = if n.ignored { ignored } else if n.is_dir { folder } else { file }
+                v.text_box("name", n.name, .Fill, .Hug, label_st)
             }
         }
     }

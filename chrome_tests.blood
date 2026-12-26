@@ -57,3 +57,22 @@ test "memoized panes refresh on state changes and stay clickable" {
     assert m.pending.len() == 1
     assert m.pending[0] == .ShowProject(1)
 }
+
+test "ignored rows invalidate left_stamp and stay clickable" {
+    let m = test_model(["/a"])
+    m.projects[0].tree.push(Node { path: "/a/build", name: "build", depth: 0, is_dir: true, ignored: false })
+    m.projects[0].tree.push(Node { path: "/a/ideas.md", name: "ideas.md", depth: 0, is_dir: false, ignored: false })
+    let a = areas(m)
+    let before = left_stamp(m, a)
+    m.projects[0].tree[0].ignored = true
+    m.projects[0].tree[1].ignored = true
+    let after = left_stamp(m, a)
+    assert before != after
+    let w = stage(m)
+    click(mut w, mut m, a.tree.x + 60.0, a.tree.y + TREE_ROW_H * 1.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .TreeRow(1)
+    m.look = Look.light()
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+}

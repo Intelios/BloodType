@@ -34,6 +34,9 @@ struct Project {
     tree: Vec<Node> = []
     /// Bumped whenever `tree` contents change, for UI memoization.
     tree_rev: u64 = 0
+    /// Fingerprint of Git metadata files last used to compute `Node.ignored`.
+    git_stamp: u64 = 0
+    git_ready: bool = false
     /// How far the tree is scrolled, in points.
     tree_y: f32 = 0.0
     /// Path of the last file or folder clicked.
