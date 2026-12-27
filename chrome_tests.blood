@@ -76,3 +76,38 @@ test "ignored rows invalidate left_stamp and stay clickable" {
     w.invalidate()
     let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
 }
+
+test "format toggle button shows on markdown files, toggles mode, and hides on plain files" {
+    let m = test_model(["/a"])
+    let sample = "# Heading 1\n## Heading 2\n### Heading 3\n- bullet\n  - nested\n- [ ] open\n- [x] done\n> quote\n---\n**bold** *em* ~~del~~ `code` [link](https://x.y)\n```blood\nlet x = 1\n```\n"
+    let d = Doc.of("/a/README.md", sample, .None, 0)
+    let r = text_area(m)
+    d.fit(m.metrics, r.w, r.h, FitOpts { scale: m.scale, formatted: true, reveal: Reveal.lines(0, 0) })
+    m.projects[0].docs.push(move d)
+    m.projects[0].docs.push(Doc.of("/a/main.blood", "fn main() {}\n", .None, 80))
+
+    let a = areas(m)
+    let before = editor_stamp(m, a)
+    let w = stage(m)
+    // Click the format toggle pinned to the right side of editor_bar.
+    click(mut w, mut m, a.editor.x + a.editor.w - 18.0, BAR_H * 0.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .ToggleFormatted
+
+    // Toggle Formatted ON and verify editor_stamp invalidates and renders cleanly in Dark & Light.
+    m.pending.clear()
+    m.formatted = true
+    assert editor_stamp(m, a) != before
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    m.look = Look.light()
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+
+    // Switch to plain `.blood` file: the format toggle button is hidden.
+    m.projects[0].doc = 1
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    click(mut w, mut m, a.editor.x + a.editor.w - 18.0, BAR_H * 0.5)
+    assert m.pending.is_empty()
+}

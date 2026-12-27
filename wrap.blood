@@ -199,7 +199,246 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
     count
 }
 
-/// How many rows each line takes, and which lines sit inside a code block.
+/// Visual cell column of byte `at` on a formatted row starting at `row_start` in column `off`.
+fn visual_col_of(s: str, segs: [Seg], row_start: u64, at: u64, off: u64 = 0) -> u64 {
+    if at <= row_start { return off }
+    let col = off
+    for seg in segs {
+        if seg.to <= row_start { continue }
+        if seg.from >= at { break }
+        match seg.kind {
+            .Hide => {}
+            .Glyph(_) => if at >= seg.to { col += seg.width }
+            .Text => {
+                let a = std.num.max(row_start, seg.from)
+                let b = std.num.min(at, seg.to)
+                if b > a { col = cells(s, a, b, col) }
+            }
+        }
+    }
+    col
+}
+
+/// Byte offset nearest to visual column `col` on a formatted row `row_start..row_end` starting at `off`.
+fn byte_at_visual_col(s: str, segs: [Seg], row_start: u64, row_end: u64, last: bool, off: u64, col: f32) -> u64 {
+    let bytes: [u8] = s
+    let want = std.f32.max(0.0, col - off.to_f32())
+    let c: u64 = 0
+    let at = row_start
+    for seg in segs {
+        if seg.to <= row_start { continue }
+        if seg.from >= row_end { break }
+        let a = std.num.max(row_start, seg.from)
+        let b = std.num.min(row_end, seg.to)
+        match seg.kind {
+            .Hide => {
+                if b >= row_end && !last { break }
+                at = b
+            }
+            .Glyph(_) => {
+                if want < c.to_f32() + seg.width.to_f32() * 0.5 { return a }
+                if b >= row_end && !last { return a }
+                c += seg.width
+                at = b
+            }
+            .Text => {
+                let cur = a
+                while cur < b {
+                    let cell = cell_at_bytes(bytes, s, cur, b, c + off)
+                    if want < c.to_f32() + cell.width.to_f32() * 0.5 { return cur }
+                    if cell.end >= row_end && !last { return cur }
+                    c += cell.width
+                    cur = cell.end
+                }
+                at = b
+            }
+        }
+    }
+    at
+}
+
+/// Fills `out` with where each visual row of a formatted line starts, honouring `.Hide` (0 width)
+/// and `.Glyph` (fixed cell width) segments. Wrapped rows align at `hang`.
+@overflow(wrap)
+fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut out: Vec<u64>) {
+    out.clear()
+    out.push(from)
+    if segs.len == 0 || from >= to { return }
+    let bytes: [u8] = s
+    // Walk leading spaces, hidden syntax, and prefix glyphs so row 0 never breaks an orphan prefix.
+    let col: u64 = 0
+    let si: u64 = 0
+    let at = from
+    while si < segs.len {
+        let seg = segs[si]
+        match seg.kind {
+            .Hide => { at = seg.to; si += 1 }
+            .Glyph(_) => { col += seg.width; at = seg.to; si += 1 }
+            .Text => {
+                let sp = skip_spaces_bytes(bytes, seg.from, seg.to)
+                if sp > seg.from { col = cells(s, seg.from, sp, col) }
+                at = sp
+                if sp < seg.to { break }
+                si += 1
+            }
+        }
+    }
+    if si >= segs.len { return }
+    let row = at
+    let brk = at
+    while si < segs.len {
+        let seg = segs[si]
+        match seg.kind {
+            .Hide => {
+                at = seg.to
+                si += 1
+            }
+            .Glyph(_) => {
+                if col + seg.width > cols && seg.from > row {
+                    row = if brk > row { brk } else { seg.from }
+                    out.push(row)
+                    col = visual_col_of(s, segs, row, seg.from, hang)
+                    continue
+                }
+                col += seg.width
+                at = seg.to
+                si += 1
+            }
+            .Text => {
+                let cur = std.num.max(at, seg.from)
+                let seg_end = seg.to
+                while cur < seg_end {
+                    let b = bytes[cur]
+                    if b >= 32 && b < 127 && (cur + 1 == seg_end || bytes[cur + 1] < 128) {
+                        let space = b == ' '
+                        if !space && col + 1 > cols && cur > row {
+                            row = if brk > row { brk } else { cur }
+                            out.push(row)
+                            col = visual_col_of(s, segs, row, cur, hang)
+                            continue
+                        }
+                        col += 1
+                        cur += 1
+                        if space || b == '-' { brk = cur }
+                        continue
+                    }
+                    let c = cell_at_bytes(bytes, s, cur, seg_end, col)
+                    let space = b == ' ' || b == '\t'
+                    if !space && col + c.width > cols && cur > row {
+                        row = if brk > row { brk } else { cur }
+                        out.push(row)
+                        col = visual_col_of(s, segs, row, cur, hang)
+                        continue
+                    }
+                    col += c.width
+                    cur = c.end
+                    if space || b == '-' { brk = cur }
+                }
+                at = seg_end
+                si += 1
+            }
+        }
+    }
+}
+
+/// Counts visual rows of a formatted line without allocating row-start offsets.
+@overflow(wrap)
+priv fn count_wrapped_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64) -> u32 {
+    if segs.len == 0 || from >= to { return 1 }
+    let bytes: [u8] = s
+    let col: u64 = 0
+    let si: u64 = 0
+    let at = from
+    while si < segs.len {
+        let seg = segs[si]
+        match seg.kind {
+            .Hide => { at = seg.to; si += 1 }
+            .Glyph(_) => { col += seg.width; at = seg.to; si += 1 }
+            .Text => {
+                let sp = skip_spaces_bytes(bytes, seg.from, seg.to)
+                if sp > seg.from { col = cells(s, seg.from, sp, col) }
+                at = sp
+                if sp < seg.to { break }
+                si += 1
+            }
+        }
+    }
+    if si >= segs.len { return 1 }
+    let count: u32 = 1
+    let row = at
+    let brk = at
+    while si < segs.len {
+        let seg = segs[si]
+        match seg.kind {
+            .Hide => {
+                at = seg.to
+                si += 1
+            }
+            .Glyph(_) => {
+                if col + seg.width > cols && seg.from > row {
+                    row = if brk > row { brk } else { seg.from }
+                    count += 1
+                    col = visual_col_of(s, segs, row, seg.from, hang)
+                    continue
+                }
+                col += seg.width
+                at = seg.to
+                si += 1
+            }
+            .Text => {
+                let cur = std.num.max(at, seg.from)
+                let seg_end = seg.to
+                while cur < seg_end {
+                    let b = bytes[cur]
+                    if b >= 32 && b < 127 && (cur + 1 == seg_end || bytes[cur + 1] < 128) {
+                        let space = b == ' '
+                        if !space && col + 1 > cols && cur > row {
+                            row = if brk > row { brk } else { cur }
+                            count += 1
+                            col = visual_col_of(s, segs, row, cur, hang)
+                            continue
+                        }
+                        col += 1
+                        cur += 1
+                        if space || b == '-' { brk = cur }
+                        continue
+                    }
+                    let c = cell_at_bytes(bytes, s, cur, seg_end, col)
+                    let space = b == ' ' || b == '\t'
+                    if !space && col + c.width > cols && cur > row {
+                        row = if brk > row { brk } else { cur }
+                        count += 1
+                        col = visual_col_of(s, segs, row, cur, hang)
+                        continue
+                    }
+                    col += c.width
+                    cur = c.end
+                    if space || b == '-' { brk = cur }
+                }
+                at = seg_end
+                si += 1
+            }
+        }
+    }
+    count
+}
+
+/// Active line range revealing raw Markdown syntax in Live Preview (inclusive).
+@derive(Copy, Eq, Show)
+struct Reveal {
+    active: bool = false
+    from: u64 = 0
+    to: u64 = 0
+}
+
+fn Reveal.none() -> Reveal { Reveal {} }
+
+fn Reveal.lines(from: u64, to: u64) -> Reveal { Reveal { active: true, from, to } }
+
+fn Reveal.contains(r: Reveal, line: u64) -> bool { r.active && line >= r.from && line <= r.to }
+
+/// How many rows each line takes, which lines sit inside a code block, and (in Formatted mode)
+/// heading scale tiers and a vertical height Fenwick tree.
 struct Layout {
     cols: u64 = 0
     rows: Vec<u32> = []
@@ -208,6 +447,38 @@ struct Layout {
     fence: Vec<u16> = []
     /// 1-indexed Fenwick tree of 64-line block row sums for O(log N) scroll/caret lookup.
     bit: Vec<u64> = []
+    /// Formatted-mode configuration and vertical height index (vectors stay empty when `!formatted`).
+    format: Format = .Plain
+    formatted: bool = false
+    scale: TypeScale = TypeScale.default()
+    text_w: f32 = 0.0
+    /// Currently revealed (raw) line range in Live Preview.
+    reveal: Reveal = Reveal {}
+    /// Heading tier per line (`0..=3`). Empty when `!formatted`.
+    tier: Vec<u8> = []
+    /// 1-indexed Fenwick tree of 64-line block heights in `1 / Y_UNIT` pt units. Empty when `!formatted`.
+    y_bit: Vec<u64> = []
+    total_y_units: u64 = 0
+}
+
+fn Layout.tier_of(l: Layout, line: u64) -> u8 {
+    if l.formatted && line < l.tier.len() { l.tier[line] } else { 0 }
+}
+
+fn Layout.cols_for(l: Layout, lv: u8) -> u64 {
+    if !l.formatted || lv == 0 { return l.cols }
+    let cw = l.scale.tier(lv).cell_w
+    if cw <= 0.0 || l.text_w <= 0.0 { return l.cols }
+    std.num.max(8, (l.text_w / cw).to_u64())
+}
+
+fn Layout.is_revealed(l: Layout, line: u64) -> bool {
+    !l.formatted || l.reveal.contains(line)
+}
+
+@inline
+priv fn line_h_units_of(rows: u32, lv: u8, scale: TypeScale) -> u64 {
+    rows.to_u64() * scale.tier(lv).h_units.to_u64()
 }
 
 @overflow(wrap)
@@ -234,6 +505,32 @@ priv fn Layout.rebuild_bit(mut l: Layout) {
     }
 }
 
+priv fn Layout.rebuild_y_bit(mut l: Layout) {
+    if !l.formatted { l.y_bit.clear(); l.total_y_units = 0; return }
+    let n = l.rows.len()
+    let blocks = (n + BLOCK_SIZE - 1) >> BLOCK_SHIFT
+    l.y_bit.clear()
+    l.y_bit.reserve(blocks + 1)
+    l.y_bit.push(0)
+    let rsl: [u32] = l.rows.view_of()
+    let tsl: [u8] = l.tier.view_of()
+    let grand: u64 = 0
+    for blk in 0..blocks {
+        let start = blk << BLOCK_SHIFT
+        let end = std.num.min(start + BLOCK_SIZE, n)
+        let sum: u64 = 0
+        for i in start..end { sum += line_h_units_of(rsl[i], tsl[i], l.scale) }
+        grand += sum
+        l.y_bit.push(sum)
+    }
+    l.total_y_units = grand
+    let m = blocks + 1
+    for i in 1..m {
+        let p = i + lowbit(i)
+        if p < m { l.y_bit[p] += l.y_bit[i] }
+    }
+}
+
 @overflow(wrap)
 priv fn Layout.bit_update(mut l: Layout, line: u64, old_v: u64, new_v: u64) {
     if old_v == new_v { return }
@@ -244,6 +541,28 @@ priv fn Layout.bit_update(mut l: Layout, line: u64, old_v: u64, new_v: u64) {
         l.bit[i] = l.bit[i] + delta
         i += lowbit(i)
     }
+}
+
+@overflow(wrap)
+priv fn Layout.y_bit_update(mut l: Layout, line: u64, old_v: u64, new_v: u64) {
+    if !l.formatted || old_v == new_v { return }
+    let delta = new_v - old_v
+    let i = (line >> BLOCK_SHIFT) + 1
+    let m = l.y_bit.len()
+    while i < m {
+        l.y_bit[i] = l.y_bit[i] + delta
+        i += lowbit(i)
+    }
+}
+
+/// Counts rows for `line` in `l`, using raw wrap when revealed and formatted segment wrap when concealed.
+priv fn count_line_formatted(l: Layout, b: TextBuf, line: u64, fence: u16, lv: u8, mut segs: Vec<Seg>) -> u32 {
+    let from = b.lines[line]
+    let end = b.line_end(line)
+    let cols = l.cols_for(lv)
+    if l.is_revealed(line) { return count_wrapped_rows(b.text, from, end, cols) }
+    let info = format_line(b.text, from, end, fence, l.format, .Concealed, cols, mut segs)
+    count_wrapped_segs(b.text, from, end, segs.view_of(), cols, info.hang)
 }
 
 fn Layout.of(b: TextBuf, cols: u64) -> Layout {
@@ -267,28 +586,135 @@ fn Layout.of(b: TextBuf, cols: u64) -> Layout {
     l
 }
 
+fn Layout.of_formatted(b: TextBuf, format: Format, formatted: bool, scale: TypeScale, text_w: f32, reveal: Reveal) -> Layout {
+    let cols = std.num.max(8, if scale.body.cell_w > 0.0 { (text_w / scale.body.cell_w).to_u64() } else { 80 })
+    if !formatted || !format.supports_formatted() {
+        let l = Layout.of(b, cols)
+        l.format = format
+        l.scale = scale
+        l.text_w = text_w
+        return move l
+    }
+    let n = b.lines.len()
+    let rows: Vec<u32> = Vec.with_capacity(n)
+    let fence: Vec<u16> = Vec.with_capacity(n)
+    let tier: Vec<u8> = Vec.with_capacity(n)
+    let l = Layout { cols, format, formatted: true, scale, text_w, reveal }
+    let bytes: [u8] = b.text
+    let segs: Vec<Seg> = []
+    let total: u64 = 0
+    let open: u16 = 0
+    for i in 0..n {
+        let from = b.lines[i]
+        let end = b.line_end(i)
+        let lv = line_tier(b.text, from, end, open, format, true)
+        let r = count_line_formatted(l, b, i, open, lv, mut segs)
+        rows.push(r)
+        fence.push(open)
+        tier.push(lv)
+        total += r.to_u64()
+        open = next_fence_bytes(bytes, from, end, open)
+    }
+    l.rows = move rows
+    l.fence = move fence
+    l.tier = move tier
+    l.total = total
+    l.rebuild_bit()
+    l.rebuild_y_bit()
+    move l
+}
+
 /// Lays out only the lines a change touched, and propagates code fences until they converge.
 fn Layout.patch(mut l: Layout, b: TextBuf, c: Change) {
     if l.cols == 0 { return }
     let n = b.lines.len()
     let bytes: [u8] = b.text
-    if c.gone == c.came {
-        // Common path: typing/deleting on existing lines — zero allocations.
+    if !l.formatted {
+        if c.gone == c.came {
+            // Common path: typing/deleting on existing lines — zero allocations.
+            for i in 0..c.came {
+                let ln = c.line + i
+                let old_r = l.rows[ln].to_u64()
+                let new_r = count_wrapped_rows(b.text, b.lines[ln], b.line_end(ln), l.cols)
+                if new_r.to_u64() != old_r {
+                    l.rows[ln] = new_r
+                    l.total = l.total - old_r + new_r.to_u64()
+                    l.bit_update(ln, old_r, new_r.to_u64())
+                }
+            }
+            let open = l.fence[c.line]
+            for i in c.line..n {
+                if i >= c.line + c.came && l.fence[i] == open { break }
+                l.fence[i] = open
+                open = next_fence_bytes(bytes, b.lines[i], b.line_end(i), open)
+            }
+            return
+        }
+        let old_n = l.rows.len()
+        let tail_start = c.line + c.gone
+        let tail_len = old_n - tail_start
+        let new_tail = c.line + c.came
+        let removed_rows: u64 = 0
+        for i in c.line..tail_start { removed_rows += l.rows[i].to_u64() }
+        if n > old_n {
+            l.rows.reserve(n - old_n)
+            l.fence.reserve(n - old_n)
+            for _ in 0..n - old_n { l.rows.push(0); l.fence.push(0) }
+        }
+        if tail_len > 0 && new_tail != tail_start {
+            std.buf.copy_within<u32>(mut l.rows.items, new_tail, tail_start, tail_len)
+            std.buf.copy_within<u16>(mut l.fence.items, new_tail, tail_start, tail_len)
+        }
+        if n < old_n {
+            l.rows.truncate(n)
+            l.fence.truncate(n)
+        }
+        let added_rows: u64 = 0
         for i in 0..c.came {
             let ln = c.line + i
-            let old_r = l.rows[ln].to_u64()
-            let new_r = count_wrapped_rows(b.text, b.lines[ln], b.line_end(ln), l.cols)
-            if new_r.to_u64() != old_r {
-                l.rows[ln] = new_r
-                l.total = l.total - old_r + new_r.to_u64()
-                l.bit_update(ln, old_r, new_r.to_u64())
-            }
+            let r = count_wrapped_rows(b.text, b.lines[ln], b.line_end(ln), l.cols)
+            l.rows[ln] = r
+            added_rows += r.to_u64()
         }
+        l.total = l.total - removed_rows + added_rows
         let open = l.fence[c.line]
         for i in c.line..n {
-            if i >= c.line + c.came && l.fence[i] == open { break }
+            if i >= new_tail && l.fence[i] == open { break }
             l.fence[i] = open
             open = next_fence_bytes(bytes, b.lines[i], b.line_end(i), open)
+        }
+        l.rebuild_bit()
+        return
+    }
+    // Formatted path: keep `rows`, `tier`, `fence`, `bit` and `y_bit` in lockstep.
+    let segs: Vec<Seg> = []
+    if c.gone == c.came {
+        let open = l.fence[c.line]
+        for i in c.line..n {
+            let touched = i < c.line + c.came
+            if !touched && l.fence[i] == open { break }
+            l.fence[i] = open
+            let from = b.lines[i]
+            let end = b.line_end(i)
+            let old_r = l.rows[i]
+            let old_lv = l.tier[i]
+            let new_lv = line_tier(b.text, from, end, open, l.format, true)
+            let new_r = count_line_formatted(l, b, i, open, new_lv, mut segs)
+            if new_r != old_r || new_lv != old_lv {
+                let old_hu = line_h_units_of(old_r, old_lv, l.scale)
+                let new_hu = line_h_units_of(new_r, new_lv, l.scale)
+                l.rows[i] = new_r
+                l.tier[i] = new_lv
+                if new_r != old_r {
+                    l.total = l.total - old_r.to_u64() + new_r.to_u64()
+                    l.bit_update(i, old_r.to_u64(), new_r.to_u64())
+                }
+                if new_hu != old_hu {
+                    l.total_y_units = l.total_y_units - old_hu + new_hu
+                    l.y_bit_update(i, old_hu, new_hu)
+                }
+            }
+            open = next_fence_bytes(bytes, from, end, open)
         }
         return
     }
@@ -301,31 +727,157 @@ fn Layout.patch(mut l: Layout, b: TextBuf, c: Change) {
     if n > old_n {
         l.rows.reserve(n - old_n)
         l.fence.reserve(n - old_n)
-        for _ in 0..n - old_n { l.rows.push(0); l.fence.push(0) }
+        l.tier.reserve(n - old_n)
+        for _ in 0..n - old_n { l.rows.push(0); l.fence.push(0); l.tier.push(0) }
     }
     if tail_len > 0 && new_tail != tail_start {
         std.buf.copy_within<u32>(mut l.rows.items, new_tail, tail_start, tail_len)
         std.buf.copy_within<u16>(mut l.fence.items, new_tail, tail_start, tail_len)
+        std.buf.copy_within<u8>(mut l.tier.items, new_tail, tail_start, tail_len)
     }
     if n < old_n {
         l.rows.truncate(n)
         l.fence.truncate(n)
+        l.tier.truncate(n)
     }
+    if l.reveal.active && n > 0 {
+        l.reveal.from = std.num.min(l.reveal.from, n - 1)
+        l.reveal.to = std.num.min(l.reveal.to, n - 1)
+    }
+    let open = l.fence[c.line]
     let added_rows: u64 = 0
-    for i in 0..c.came {
-        let ln = c.line + i
-        let r = count_wrapped_rows(b.text, b.lines[ln], b.line_end(ln), l.cols)
-        l.rows[ln] = r
-        added_rows += r.to_u64()
+    for i in c.line..n {
+        let in_new = i < new_tail
+        if !in_new && l.fence[i] == open { break }
+        l.fence[i] = open
+        let from = b.lines[i]
+        let end = b.line_end(i)
+        let old_r = if in_new { 0u32 } else { l.rows[i] }
+        let lv = line_tier(b.text, from, end, open, l.format, true)
+        let r = count_line_formatted(l, b, i, open, lv, mut segs)
+        l.rows[i] = r
+        l.tier[i] = lv
+        if in_new { added_rows += r.to_u64() }
+        else { l.total = l.total - old_r.to_u64() + r.to_u64() }
+        open = next_fence_bytes(bytes, from, end, open)
     }
     l.total = l.total - removed_rows + added_rows
-    let open = l.fence[c.line]
-    for i in c.line..n {
-        if i >= new_tail && l.fence[i] == open { break }
-        l.fence[i] = open
-        open = next_fence_bytes(bytes, b.lines[i], b.line_end(i), open)
-    }
     l.rebuild_bit()
+    l.rebuild_y_bit()
+}
+
+/// Updates the revealed line range in Live Preview, re-wrapping only lines entering or leaving
+/// the range. Returns the net vertical height change (in points) of lines strictly above `anchor_line`.
+fn Layout.set_reveal(mut l: Layout, b: TextBuf, next: Reveal, anchor_line: u64) -> f32 {
+    if !l.formatted || l.rows.is_empty() {
+        l.reveal = next
+        return 0.0
+    }
+    let n = l.rows.len()
+    let clamped = if next.active { Reveal.lines(std.num.min(next.from, n - 1), std.num.min(next.to, n - 1)) } else { Reveal.none() }
+    let old = if l.reveal.active { Reveal.lines(std.num.min(l.reveal.from, n - 1), std.num.min(l.reveal.to, n - 1)) } else { Reveal.none() }
+    if old == clamped { return 0.0 }
+    l.reveal = clamped
+    let segs: Vec<Seg> = []
+    let delta_above: i64 = 0
+    if old.active {
+        for ln in old.from..old.to + 1 {
+            if clamped.contains(ln) { continue }
+            let old_r = l.rows[ln]
+            let lv = l.tier[ln]
+            let new_r = count_line_formatted(l, b, ln, l.fence[ln], lv, mut segs)
+            if new_r != old_r {
+                let old_hu = line_h_units_of(old_r, lv, l.scale)
+                let new_hu = line_h_units_of(new_r, lv, l.scale)
+                l.rows[ln] = new_r
+                l.total = l.total - old_r.to_u64() + new_r.to_u64()
+                l.bit_update(ln, old_r.to_u64(), new_r.to_u64())
+                l.total_y_units = l.total_y_units - old_hu + new_hu
+                l.y_bit_update(ln, old_hu, new_hu)
+                if ln < anchor_line { delta_above += new_hu.to_i64() - old_hu.to_i64() }
+            }
+        }
+    }
+    if clamped.active {
+        for ln in clamped.from..clamped.to + 1 {
+            if old.contains(ln) { continue }
+            let old_r = l.rows[ln]
+            let lv = l.tier[ln]
+            let new_r = count_line_formatted(l, b, ln, l.fence[ln], lv, mut segs)
+            if new_r != old_r {
+                let old_hu = line_h_units_of(old_r, lv, l.scale)
+                let new_hu = line_h_units_of(new_r, lv, l.scale)
+                l.rows[ln] = new_r
+                l.total = l.total - old_r.to_u64() + new_r.to_u64()
+                l.bit_update(ln, old_r.to_u64(), new_r.to_u64())
+                l.total_y_units = l.total_y_units - old_hu + new_hu
+                l.y_bit_update(ln, old_hu, new_hu)
+                if ln < anchor_line { delta_above += new_hu.to_i64() - old_hu.to_i64() }
+            }
+        }
+    }
+    delta_above.to_f32() / Y_UNIT
+}
+
+/// Top y position (in points, before scroll/padding) of `line`.
+fn Layout.y_of_line(l: Layout, line: u64, body_cell_h: f32) -> f32 {
+    if !l.formatted { return l.row_of(line).to_f32() * body_cell_h }
+    let blk = line >> BLOCK_SHIFT
+    let acc: u64 = 0
+    let i = blk
+    while i > 0 {
+        acc += l.y_bit[i]
+        i -= lowbit(i)
+    }
+    let rsl: [u32] = l.rows.view_of()
+    let tsl: [u8] = l.tier.view_of()
+    let start = blk << BLOCK_SHIFT
+    for k in start..line { acc += line_h_units_of(rsl[k], tsl[k], l.scale) }
+    acc.to_f32() / Y_UNIT
+}
+
+/// Total height of all lines (in points, excluding vertical padding).
+fn Layout.total_y(l: Layout, body_cell_h: f32) -> f32 {
+    if l.formatted { l.total_y_units.to_f32() / Y_UNIT } else { l.total.to_f32() * body_cell_h }
+}
+
+/// The line containing vertical offset `y` (in points, before padding), and the top y of that line.
+fn Layout.line_at_y(l: Layout, y: f32, body_cell_h: f32) -> (u64, f32) {
+    let n = l.rows.len()
+    if n == 0 { return (0, 0.0) }
+    if !l.formatted {
+        let row = std.f32.max(0.0, y / body_cell_h).to_u64()
+        let (ln, first) = l.line_at(row)
+        return (ln, first.to_f32() * body_cell_h)
+    }
+    let target = std.f32.max(0.0, y * Y_UNIT).to_u64()
+    let m = l.y_bit.len()
+    let blk: u64 = 0
+    let acc: u64 = 0
+    let step: u64 = 1
+    while (step << 1) < m { step = step << 1 }
+    while step > 0 {
+        let next = blk + step
+        if next < m && acc + l.y_bit[next] <= target {
+            acc += l.y_bit[next]
+            blk = next
+        }
+        step = step >> 1
+    }
+    let start = blk << BLOCK_SHIFT
+    if start >= n {
+        let last = n - 1
+        let last_h = line_h_units_of(l.rows[last], l.tier[last], l.scale)
+        return (last, l.total_y_units.saturating_sub(last_h).to_f32() / Y_UNIT)
+    }
+    let rsl: [u32] = l.rows.view_of()
+    let tsl: [u8] = l.tier.view_of()
+    for i in start..n {
+        let h = line_h_units_of(rsl[i], tsl[i], l.scale)
+        if target < acc + h || i + 1 == n { return (i, acc.to_f32() / Y_UNIT) }
+        acc += h
+    }
+    (n - 1, acc.to_f32() / Y_UNIT)
 }
 
 /// The line that row `row` belongs to, and the first row of that line.

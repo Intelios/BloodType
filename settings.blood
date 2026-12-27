@@ -5,6 +5,60 @@ const FONT_PT: f32 = 14.0
 const UI_PT: f32 = 13.0
 /// Row height as a multiple of the font's own line height.
 const LINE_SPACING: f32 = 1.15
+/// Scaled heading sizes for Formatted mode (monospace bold).
+const H1_PT: f32 = 22.0
+const H2_PT: f32 = 18.0
+const H3_PT: f32 = 16.0
+const HEADING_SPACING: f32 = 1.28
+/// Fixed-point resolution (1/64 pt) for drift-free vertical Fenwick tree sums.
+const Y_UNIT: f32 = 64.0
+
+/// Metrics for one monospace scale tier (body or H1–H3). 16 bytes so `TypeScale` stays <= 64 bytes.
+@derive(Copy, Eq)
+struct Tier {
+    pt: f32
+    cell_w: f32
+    /// Natural font line height inside `cell_h()`, used to optically centre glyphs and caret.
+    line_h: f32
+    /// Row height quantized to `1 / Y_UNIT` pt.
+    h_units: u32
+}
+
+fn Tier.of(pt: f32, cell_w: f32, cell_h: f32, line_h: f32) -> Tier {
+    let units = std.num.max(1, (cell_h * Y_UNIT + 0.5).to_u64()).to_u32()
+    Tier { pt, cell_w, line_h, h_units: units }
+}
+
+fn Tier.cell_h(t: Tier) -> f32 { t.h_units.to_f32() / Y_UNIT }
+
+/// Monospace body plus scaled heading metrics for Formatted mode.
+@derive(Copy, Eq)
+struct TypeScale {
+    body: Tier
+    h1: Tier
+    h2: Tier
+    h3: Tier
+}
+
+fn TypeScale.from_metrics(c: ui.terminal.CellMetrics) -> TypeScale {
+    let body_line = c.cell_h / LINE_SPACING
+    let body = Tier.of(FONT_PT, c.cell_w, c.cell_h, body_line)
+    let r1 = H1_PT / FONT_PT
+    let r2 = H2_PT / FONT_PT
+    let r3 = H3_PT / FONT_PT
+    TypeScale {
+        body
+        h1: Tier.of(H1_PT, c.cell_w * r1, body_line * r1 * HEADING_SPACING, body_line * r1)
+        h2: Tier.of(H2_PT, c.cell_w * r2, body_line * r2 * HEADING_SPACING, body_line * r2)
+        h3: Tier.of(H3_PT, c.cell_w * r3, body_line * r3 * HEADING_SPACING, body_line * r3)
+    }
+}
+
+fn TypeScale.default() -> TypeScale { TypeScale.from_metrics(ui.terminal.CellMetrics.default_mono()) }
+
+fn TypeScale.tier(s: TypeScale, lv: u8) -> Tier {
+    if lv == 1 { s.h1 } else if lv == 2 { s.h2 } else if lv == 3 { s.h3 } else { s.body }
+}
 
 const WINDOW_W: f32 = 1360.0
 const WINDOW_H: f32 = 860.0
@@ -62,6 +116,10 @@ struct Look {
     link: ui.Color
     url: ui.Color
     marker: ui.Color
+    /// Subtle neutral slab behind inline code pills and fenced code blocks in Formatted mode.
+    code_bg: ui.Color
+    /// Subtle divider rule beneath H1/H2 headings and table separators.
+    rule: ui.Color
 }
 
 fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
@@ -76,6 +134,7 @@ fn Look.dark() -> Look {
         caret: rgb(0x72CFFE), selection: ui.Color.from_rgb(0x72CFFE, 0.24), found: ui.Color.from_rgb(0xFBEE5C, 0.35)
         title: rgb(0xFDD888), strong: rgb(0xFFFFFF), emphasis: rgb(0xDDDDDD), code: rgb(0xE1D797)
         link: rgb(0x5B95F8), url: rgb(0x7FAEF9), marker: rgb(0x9E9E9E)
+        code_bg: rgb(0x1C1C1D), rule: ui.Color.from_rgb(0x424242, 0.7)
     }
 }
 
@@ -89,6 +148,7 @@ fn Look.light() -> Look {
         caret: rgb(0x5C78E2), selection: ui.Color.from_rgb(0x5C78E2, 0.24), found: ui.Color.from_rgb(0x5C79E2, 0.4)
         title: rgb(0xD3604F), strong: rgb(0xAD6E25), emphasis: rgb(0x5C78E2), code: rgb(0x649F57)
         link: rgb(0x5B79E3), url: rgb(0x3882B7), marker: rgb(0xD3604F)
+        code_bg: rgb(0xEFEFF1), rule: ui.Color.from_rgb(0xBFBFC0, 0.75)
     }
 }
 

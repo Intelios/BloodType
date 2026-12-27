@@ -98,22 +98,51 @@ fn App.find_key(mut app: App, i: u64, key: ui.KeyIn, mods: ui.Mods) -> bool need
 }
 
 /// Clicking and dragging in the text.
-fn App.text_pointer(mut app: App, ev: ui.engine.HostEvent, now: u64) {
+fn App.text_pointer(mut app: App, ev: ui.engine.HostEvent, now: u64) needs { Sys } {
     let .Some(i) = app.m.shown_doc() else { return }
     let p = app.m.active
     let r = text_area(app.m)
-    let at = app.m.projects[p].docs[i].hit(app.m.metrics, app.x - r.x, app.y - r.y)
+    let rx = app.x - r.x
+    let ry = app.y - r.y
     if ev.kind == ui.engine.EV_DOWN {
+        let mods = ui.engine.mac_mods(ev.mods)
+        if mods == (ui.Mods { cmd: true }) {
+            if app.m.projects[p].docs[i].hit_link(app.m.metrics, rx, ry) is .Some(url) {
+                try { ui.desktop.open_url(url)? } catch { err => app.report(.Some("Can't open link: ${err}")) }
+                app.grab = .None
+                app.clicks = 0
+                return
+            }
+        }
+        if mods == (ui.Mods {}) {
+            if app.m.projects[p].docs[i].hit_checkbox(app.m.metrics, rx, ry) is .Some(x_byte) {
+                app.m.projects[p].docs[i].toggle_checkbox(x_byte)
+                app.m.dirty = true
+                app.grab = .None
+                app.clicks = 0
+                return
+            }
+        }
+        let at = app.m.projects[p].docs[i].hit(app.m.metrics, rx, ry)
         let near = std.f32.abs(app.x - app.click_x) < 4.0 && std.f32.abs(app.y - app.click_y) < 4.0
         app.clicks = if near && now - app.click_at < DOUBLE_CLICK_NS && app.clicks < 3 { app.clicks + 1 } else { 1 }
         app.click_at = now
         app.click_x = app.x
         app.click_y = app.y
-        if app.clicks == 1 { app.m.projects[p].docs[i].move_to(at, ui.engine.mac_mods(ev.mods).shift) }
-        else { app.m.projects[p].docs[i].select_around(at, app.clicks == 3) }
+        if app.clicks == 1 {
+            app.m.click_anchor_line = .Some(app.m.projects[p].docs[i].buf.line_of(at))
+            app.m.projects[p].docs[i].move_to(at, mods.shift)
+        } else {
+            // On a formatted line, click 1 revealed syntax around `d.caret`; reuse it so double-click stays on the word.
+            let target = if app.m.projects[p].docs[i].layout.formatted { app.m.projects[p].docs[i].caret } else { at }
+            app.m.projects[p].docs[i].select_around(target, app.clicks == 3)
+        }
         app.m.dirty = true
-    } else if ev.kind == ui.engine.EV_MOVE && app.clicks == 1 && at != app.m.projects[p].docs[i].caret {
-        app.m.projects[p].docs[i].move_to(at, true)
-        app.m.dirty = true
+    } else if ev.kind == ui.engine.EV_MOVE && app.clicks == 1 {
+        let at = app.m.projects[p].docs[i].hit(app.m.metrics, rx, ry)
+        if at != app.m.projects[p].docs[i].caret {
+            app.m.projects[p].docs[i].move_to(at, true)
+            app.m.dirty = true
+        }
     }
 }

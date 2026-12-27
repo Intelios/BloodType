@@ -67,6 +67,26 @@ fn measure(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
     }
 }
 
+priv fn measure_tier(sh: ui.Window, pt: f32, face: u8, spacing: f32, fallback_w: f32, fallback_line_h: f32) -> Tier needs { ui.WindowHost } {
+    let sample = sh.measure_text("MMMMMMMMMM", pt, face, "")
+    let cw = if sample > 20.0 { sample / 10.0 } else { fallback_w }
+    let lh = match sh.font_metrics(pt, face) {
+        .Some(f) if f.valid() => f.line_h()
+        _ => fallback_line_h
+    }
+    Tier.of(pt, cw, lh * spacing, lh)
+}
+
+fn measure_scale(sh: ui.Window, body: ui.terminal.CellMetrics, faces: Faces) -> TypeScale needs { ui.WindowHost } {
+    let fb = TypeScale.from_metrics(body)
+    TypeScale {
+        body: fb.body
+        h1: measure_tier(sh, H1_PT, faces.bold, HEADING_SPACING, fb.h1.cell_w, fb.h1.line_h)
+        h2: measure_tier(sh, H2_PT, faces.bold, HEADING_SPACING, fb.h2.cell_w, fb.h2.line_h)
+        h3: measure_tier(sh, H3_PT, faces.bold, HEADING_SPACING, fb.h3.cell_w, fb.h3.line_h)
+    }
+}
+
 fn shifted(ev: ui.engine.HostEvent, r: ui.Rect) -> ui.engine.HostEvent {
     ui.engine.HostEvent { a: ev.a - (r.x * 16.0).to_i32(), b: ev.b - (r.y * 16.0).to_i32(), ..ev }
 }
@@ -284,6 +304,11 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
         }
         .Reload => if app.m.shown_doc() is .Some(i) { app.report(app.m.projects[app.m.active].docs[i].reload()); app.touched = true }
         .KeepMine => if app.m.shown_doc() is .Some(i) { app.m.projects[app.m.active].docs[i].keep_mine(); app.touched = true }
+        .ToggleFormatted => {
+            app.m.formatted = !app.m.formatted
+            app.m.dirty = true
+            app.touched = true
+        }
     }
 }
 
@@ -295,6 +320,10 @@ fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) 
         if app.m.has_project() && !app.m.projects[app.m.active].selected.is_empty() {
             app.report(reveal(app.m.projects[app.m.active].selected))
         }
+        return true
+    }
+    if mods == (ui.Mods { cmd: true, shift: true }) && key == 'm' {
+        app.handle(mux, .ToggleFormatted, now)
         return true
     }
     if mods != (ui.Mods { cmd: true }) { return false }
@@ -346,10 +375,12 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
             else { .Chrome }
         if app.grab == .Term && app.m.focus != .Term {
             app.m.focus = .Term
+            app.m.dirty = true
             app.sync_terms(mux, now)
         }
         if app.grab == .Text && app.m.focus != .Editor {
             app.m.focus = .Editor
+            app.m.dirty = true
             app.sync_terms(mux, now)
         }
     }
@@ -395,6 +426,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     }
     if k == ui.engine.EV_FOCUS || k == ui.engine.EV_BLUR {
         app.m.win_focused = k == ui.engine.EV_FOCUS
+        app.m.dirty = true
         app.grab = .None
         app.tracker = ui.terminal.InputTracker.new()
         if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.m.hover = .None; app.chrome_input(ev) }
@@ -451,8 +483,15 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
         .Some(t) => inside(a.term, app.x, app.y) && app.m.projects[app.m.active].terms[t].pane.hover is .Some(_)
         .None => false
     }
+    let check_hover = match app.m.shown_doc() {
+        .Some(i) if app.m.formatted => {
+            let r = text_area(app.m)
+            inside(r, app.x, app.y) && app.m.projects[app.m.active].docs[i].hit_checkbox(app.m.metrics, app.x - r.x, app.y - r.y) is .Some(_)
+        }
+        _ => false
+    }
     let want: ui.PointerCursor = if app.grab == .DivLeft || app.grab == .DivTerm || (app.grab == .None && near) { .ResizeEW }
-        else if link { .Pointer }
+        else if link || check_hover { .Pointer }
         else if inside(a.term, app.x, app.y) || (app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)) { .Text }
         else { .Default }
     if want != app.cursor {
@@ -485,11 +524,25 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
     }
 }
 
+/// Which lines of `d` should reveal raw Markdown syntax in Live Preview.
+fn reveal_range(m: Model, d: Doc) -> Reveal {
+    if !m.win_focused || (m.focus != .Editor && m.focus != .Find) { return Reveal.none() }
+    let (lo, hi) = d.selection()
+    let first = d.buf.line_of(lo)
+    let last = d.buf.line_of(hi)
+    if last - first <= 64 { return Reveal.lines(first, last) }
+    let cl = d.buf.line_of(d.caret)
+    Reveal.lines(cl, cl)
+}
+
 /// Draws if anything on screen changed. Terminals that aren't shown are never drawn.
 fn App.present(mut app: App, now: u64) needs { Sys } {
     if app.m.dirty && app.m.shown_doc() is .Some(i) {
         let r = text_area(app.m)
-        app.m.projects[app.m.active].docs[i].fit(app.m.metrics, r.w, r.h)
+        let reveal = reveal_range(app.m, app.m.projects[app.m.active].docs[i])
+        let anchor = app.m.click_anchor_line
+        app.m.click_anchor_line = .None
+        app.m.projects[app.m.active].docs[i].fit(app.m.metrics, r.w, r.h, FitOpts { scale: app.m.scale, formatted: app.m.formatted, reveal, anchor })
         if app.m.find is .Some(q) && !q.is_empty() {
             app.m.projects[app.m.active].docs[i].sync_find(q)
         }
@@ -650,7 +703,9 @@ fn open_app() -> Option<App> needs { Sys } {
         italic: bind_font(mut sh, ui.FACE_USER + 1, ["SFMono-RegularItalic", "Menlo-Italic"], 0)
         bold_italic: bind_font(mut sh, ui.FACE_USER + 2, ["SFMono-BoldItalic", "Menlo-BoldItalic"], 0)
     }
-    let m = Model { w: WINDOW_W, h: WINDOW_H, look: Look.of(dark), metrics: measure(sh), faces }
+    let metrics = measure(sh)
+    let scale = measure_scale(sh, metrics, faces)
+    let m = Model { w: WINDOW_W, h: WINDOW_H, look: Look.of(dark), metrics, scale, faces }
     restore(mut m)
     for path in std.os.args() {
         if !path.starts_with("/") { continue }

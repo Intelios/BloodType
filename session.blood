@@ -38,6 +38,8 @@ struct Saved {
     term_w: i64
     left_open: bool
     term_open: bool
+    /// Missing from sessions saved before Formatted mode existed.
+    formatted: Option<bool>
 }
 
 /// The session file. `BLOODTYPE_STATE` points tests at a different folder.
@@ -66,7 +68,10 @@ fn Model.remember(m: Model) -> Saved {
             open: move open, selected: p.selected.clone()
         })
     }
-    Saved { projects: move projects, active: m.active, left_w: m.left_w.to_i64(), term_w: m.term_w.to_i64(), left_open: m.left_open, term_open: m.term_open }
+    Saved {
+        projects: move projects, active: m.active, left_w: m.left_w.to_i64(), term_w: m.term_w.to_i64()
+        left_open: m.left_open, term_open: m.term_open, formatted: .Some(m.formatted)
+    }
 }
 
 /// Opens a file as it was. Unsaved edits come back; if the file has changed since, it asks.
@@ -108,6 +113,7 @@ fn recall(saved: Saved, mut m: Model) needs { std.sys.Fs } {
     m.term_w = saved.term_w.to_f32()
     m.left_open = saved.left_open
     m.term_open = saved.term_open
+    m.formatted = saved.formatted ?? false
 }
 
 /// Puts the last session back. A session file that can't be read is set aside, not overwritten.

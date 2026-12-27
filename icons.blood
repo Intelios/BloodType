@@ -6,7 +6,7 @@ const ICON_PT: f32 = 16.0
 /// Blood holds 256 images at most, and terminals may want some of them.
 const ICONS_MAX: u64 = 150
 
-/// Keys for the 8 tiny macOS SF Symbols drawn as uploaded images so Blood's 4 MiB icon atlas stays unallocated.
+/// Keys for the tiny macOS SF Symbols drawn as uploaded images so Blood's 4 MiB icon atlas stays unallocated.
 const SYM_X_12: str = "@sym:xmark:12"
 const SYM_X_16: str = "@sym:xmark:16"
 const SYM_PLUS_16: str = "@sym:plus:16"
@@ -15,6 +15,9 @@ const SYM_CHEV_DOWN: str = "@sym:chevron.down"
 const SYM_CHEV_RIGHT: str = "@sym:chevron.right"
 const SYM_TERM_ON: str = "@sym:terminal:on"
 const SYM_TERM_OFF: str = "@sym:terminal:off"
+const SYM_FMT_ON: str = "@sym:doc.richtext:on"
+const SYM_FMT_OFF: str = "@sym:doc.richtext:off"
+const SYM_CHECK: str = "@sym:checkmark:10"
 
 /// Compares `a[a0..a1]` with `b` in unsigned byte order.
 @inline
@@ -153,6 +156,9 @@ fn App.ready_symbols(mut app: App) needs { Sys } {
     app.upload_symbol(SYM_CHEV_RIGHT, "chevron.right", 12.0, 9.0, 1, muted)
     app.upload_symbol(SYM_TERM_ON, "terminal", 15.0, 12.0, 0, text)
     app.upload_symbol(SYM_TERM_OFF, "terminal", 15.0, 12.0, 0, muted)
+    app.upload_symbol(SYM_FMT_ON, "doc.richtext", 15.0, 12.0, 1, text)
+    app.upload_symbol(SYM_FMT_OFF, "doc.richtext", 15.0, 12.0, 0, muted)
+    app.upload_symbol(SYM_CHECK, "checkmark", 10.0, 8.5, 3, 0xFFFFFF)
     app.symbols_dark = .Some(app.m.look.dark)
 }
 

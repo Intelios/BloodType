@@ -28,6 +28,18 @@ pub fn bench_wrap_large_doc(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
+pub fn bench_wrap_large_doc_formatted(mut b: std.perf.Bencher) -> u64 {
+    let buf = TextBuf.of(sample_md(200))
+    let scale = TypeScale.default()
+    let text_w = 80.0 * scale.body.cell_w
+    let acc: u64 = 0
+    while b.step() {
+        let l = Layout.of_formatted(buf, .Markdown, true, scale, text_w, Reveal.lines(0, 0))
+        acc = acc.wrapping_add(l.total_y_units)
+    }
+    acc
+}
+
 pub fn bench_typing_large_doc(mut b: std.perf.Bencher) -> u64 {
     let d = Doc.of("/p/bench.md", sample_md(200), .None)
     d.layout = Layout.of(d.buf, 80)
@@ -177,6 +189,29 @@ pub fn bench_ui_frame_term_tick(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_ui_frame_editor_type(mut b: std.perf.Bencher) -> u64 {
     let m = bench_model()
     m.focus = .Editor
+    let scene = ui.Scene.open<Msg>(512, m.w, m.h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let _ = scene.step_outline_with(m, mut shell, text, draw)
+    let acc: u64 = 0
+    while b.step() {
+        m.projects[0].docs[0].type_text("a")
+        m.projects[0].docs[0].delete(false, .Grapheme)
+        scene.invalidate()
+        let _ = scene.step_outline_with(m, mut shell, text, draw)
+        acc = acc.wrapping_add(scene.node_count())
+    }
+    acc
+}
+
+pub fn bench_ui_frame_editor_formatted(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_model()
+    m.focus = .Editor
+    m.formatted = true
+    let r = text_area(m)
+    m.projects[0].docs[0].fit(m.metrics, r.w, r.h, FitOpts { scale: m.scale, formatted: true, reveal: Reveal.lines(0, 0) })
     let scene = ui.Scene.open<Msg>(512, m.w, m.h)
     scene.prefer(.Instant)
     let shell = ui.FakeShell {}

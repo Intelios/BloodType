@@ -66,5 +66,18 @@ test "a session saved before projects had colours still loads" {
         assert back.active == 1
         assert back.projects[0].color == 0
         assert back.projects[1].color == 1
+        assert !back.formatted
+    }
+}
+
+test "formatted mode preference round-trips through session json" {
+    provide { std.sys.MemFs } {
+        let m = test_model(["/a"])
+        m.formatted = true
+        let back = round_trip(m)?
+        assert back.formatted
+        back.formatted = false
+        let back2 = round_trip(back)?
+        assert !back2.formatted
     }
 }

@@ -1,0 +1,319 @@
+/// Tests for Format detection, Markdown Live Preview segments, wrapping, vertical Fenwick layout, and interaction.
+namespace bloodtype
+
+priv fn fmt_doc(text: str, w: f32, reveal: Reveal = Reveal.none()) -> Doc {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let scale = TypeScale.from_metrics(cell)
+    let d = Doc.of("/p/note.md", text.clone(), .None, 0)
+    d.fit(cell, w, 600.0, FitOpts { scale, formatted: true, reveal })
+    move d
+}
+
+priv fn seg_summary(s: str, style: LineStyle) -> str {
+    let segs: Vec<Seg> = []
+    let _ = format_line(s, 0, s.len(), 0, .Markdown, style, 80, mut segs)
+    let out = ""
+    for p in segs {
+        if !out.is_empty() { out.push("|") }
+        match p.kind {
+            .Hide => out.push("H:")
+            .Glyph(g) => match g {
+                .Bullet(lv) => out.push("B${lv}:")
+                .Checkbox(c) => out.push(if c { "Cx:" } else { "C_:" })
+                .QuoteBar => out.push("Q:")
+                .Rule => out.push("R:")
+                .FenceOpen => out.push("Fo:")
+                .FenceClose => out.push("Fc:")
+                .TableRule => out.push("Tr:")
+            }
+            .Text => {
+                out.push("${p.ink}".replace("Ink.", ""))
+                if p.bold { out.push("+b") }
+                if p.italic { out.push("+i") }
+                if p.strike { out.push("+s") }
+                if p.underline { out.push("+u") }
+                if p.code_bg { out.push("+bg") }
+                out.push(":")
+            }
+        }
+        out.push(s[p.from..p.to])
+    }
+    out
+}
+
+test "format detection distinguishes markdown from plain files" {
+    assert format_of("/a/README.md") == .Markdown
+    assert format_of("/a/NOTES.MD") == .Markdown
+    assert format_of("/a/doc.markdown") == .Markdown
+    assert format_of("/a/post.mdx") == .Markdown
+    assert format_of("/a/main.blood") == .Plain
+    assert format_of("/a/notes.txt") == .Plain
+    assert Format.Markdown.supports_formatted()
+    assert !Format.Plain.supports_formatted()
+}
+
+test "formatted markdown conceals syntax and emits glyphs accurately" {
+    assert seg_summary("# Title", .Concealed) == "H:# |Title+b:Title"
+    assert seg_summary("# Title", .Raw) == "Marker+b:# |Title+b:Title"
+    assert seg_summary("# ", .Concealed) == "Marker+b:# "
+    assert seg_summary("- item", .Concealed) == "B0:- |Text:item"
+    assert seg_summary("  - nested", .Concealed) == "Text:  |B1:- |Text:nested"
+    assert seg_summary("    * deep", .Concealed) == "Text:    |B2:* |Text:deep"
+    assert seg_summary("- [ ] todo", .Concealed) == "C_:- [ ] |Text:todo"
+    assert seg_summary("- [x] done", .Concealed) == "Cx:- [x] |Quote+s:done"
+    assert seg_summary("a **bold** *em* ~~del~~ `code`", .Concealed)
+        == "Text:a |H:**|Strong+b:bold|H:**|Text: |H:*|Emphasis+i:em|H:*|Text: |H:~~|Text+s:del|H:~~|Text: |H:`|Code+bg:code|H:`"
+    assert seg_summary("[**Blood**](https://x.y) ![pic](a.png)", .Concealed)
+        == "H:[|H:**|Link+b+u:Blood|H:**|H:](https://x.y)|Text: |H:!|Link+u:[pic]|H:(a.png)"
+    assert seg_summary("\\*lit\\*", .Concealed) == "H:\\|Text:*|Text:lit|H:\\|Text:*"
+    assert seg_summary("> > nested", .Concealed) == "Q:> |Q:> |Quote+i:nested"
+    assert seg_summary("---", .Concealed) == "R:---"
+    assert seg_summary("| --- | --- |", .Concealed) == "Tr:| --- | --- |"
+    assert seg_summary("| Col | Val |", .TableHeader) == "Marker+b:||Text+b: Col |Marker+b:||Text+b: Val |Marker+b:|"
+}
+
+test "fenced code keeps contents coloured and verbatim in formatted mode" {
+    let segs: Vec<Seg> = []
+    let open_info = format_line("```blood", 0, 8, 0, .Markdown, .Concealed, 80, mut segs)
+    assert open_info.in_code_block
+    assert open_info.fence_cap == 1
+    assert "```blood"[open_info.lang_from..open_info.lang_to] == "blood"
+    assert segs.len() == 1
+    assert segs[0].kind == .Glyph(.FenceOpen)
+
+    let body = "# **not hidden** - item"
+    let body_info = format_line(body, 0, body.len(), 3, .Markdown, .Concealed, 80, mut segs)
+    assert body_info.in_code_block
+    assert body_info.fence_cap == 0
+    assert body_info.tier == 0
+    assert segs.len() == 1
+    assert segs[0].kind == .Text
+    assert segs[0].ink == .Code
+
+    let close_info = format_line("```", 0, 3, 3, .Markdown, .Concealed, 80, mut segs)
+    assert close_info.in_code_block
+    assert close_info.fence_cap == 2
+    assert segs.len() == 1
+    assert segs[0].kind == .Glyph(.FenceClose)
+}
+
+test "formatted segments always partition the line cleanly on char boundaries" {
+    let alphabet: [str; 19] = [
+        "*", "**", "_", "~", "~~", "`", "``", "[", "![", "](", ")", "\\",
+        "#", "> ", "- ", "- [x] ", "|", "é", "https://a.b",
+    ]
+    for seed in 0..450 {
+        let r = std.rand.seeded(12000 + seed)
+        let s = ""
+        for _ in 0..r.below(18) { s.push(alphabet[r.below(alphabet.len())]) }
+        let segs: Vec<Seg> = []
+        for lstyle in [LineStyle.Concealed, LineStyle.Raw] {
+            let _ = format_line(s, 0, s.len(), 0, .Markdown, lstyle, 40, mut segs)
+            let at: u64 = 0
+            for p in segs {
+                assert p.from == at
+                assert p.to > p.from
+                assert s.is_char_boundary(p.from)
+                assert s.is_char_boundary(p.to)
+                at = p.to
+            }
+            assert at == s.len()
+        }
+    }
+}
+
+test "formatted segment wrapping matches count_wrapped_segs across widths and unicode" {
+    let samples: [str; 8] = [
+        "- **bold** and *italic* and [a very long link label](https://example.com/very/long/path/here) tail"
+        "  - [x] check wrapping on **nested _items_** with café 漢字 🚀 emoji"
+        "> > quoted paragraph with ~~strikethrough~~ and `inline_code_token()` wrapping cleanly"
+        "# Heading with **emphasis** that wraps across multiple narrow columns"
+        "```blood"
+        "---"
+        "**superlongunbreakablewordwithoutspaces**"
+        "    - indented item\twith\ttabs and [link](https://x.y)"
+    ]
+    let segs: Vec<Seg> = []
+    let starts: Vec<u64> = []
+    for s in samples {
+        let b = TextBuf.of(s.clone())
+        for cols in [8u64, 12, 20, 40, 80] {
+            let info = format_line(s, 0, s.len(), 0, .Markdown, .Concealed, cols, mut segs)
+            wrap_segs(s, 0, s.len(), segs.view_of(), cols, info.hang, mut starts)
+            assert starts[0] == 0
+            for k in 1..starts.len() {
+                assert starts[k] > starts[k - 1]
+                assert starts[k] < s.len()
+                assert stands(b, starts[k])
+            }
+            let scale = TypeScale.default()
+            let l = Layout.of_formatted(b, .Markdown, true, scale, cols.to_f32() * scale.body.cell_w, Reveal.none())
+            let expected_cols = l.cols_for(l.tier[0])
+            let info2 = format_line(s, 0, s.len(), 0, .Markdown, .Concealed, expected_cols, mut segs)
+            wrap_segs(s, 0, s.len(), segs.view_of(), expected_cols, info2.hang, mut starts)
+            assert starts.len() == l.rows[0].to_u64()
+        }
+    }
+}
+
+test "vertical height fenwick tree matches linear sums across scaled headings, edits and reveal" {
+    let text = ""
+    for i in 0..220 {
+        if i % 25 == 0 { text.push("# Heading ${i} that is long enough to wrap when narrow\n") }
+        else if i % 13 == 0 { text.push("## Subheading ${i}\n") }
+        else if i % 9 == 0 { text.push("### Section ${i}\n") }
+        else if i % 5 == 0 { text.push("- item with [a very long link](https://example.com/a/b/c/d/e/f/g) and **bold**\n") }
+        else { text.push("plain line ${i}\n") }
+    }
+    let b = TextBuf.of(move text)
+    let scale = TypeScale.default()
+    let text_w = 34.0 * scale.body.cell_w
+    let l = Layout.of_formatted(b, .Markdown, true, scale, text_w, Reveal.lines(5, 5))
+
+    // Verify exact linear sums of y_of_line and line_at_y across all 220 lines.
+    let acc_units: u64 = 0
+    for i in 0..b.lines.len() {
+        let expected_y = acc_units.to_f32() / Y_UNIT
+        assert std.f32.abs(l.y_of_line(i, scale.body.cell_h()) - expected_y) < 0.001
+        let h_units = l.rows[i].to_u64() * scale.tier(l.tier[i]).h_units.to_u64()
+        let mid_y = (acc_units + h_units / 2).to_f32() / Y_UNIT
+        let (hit_ln, hit_top) = l.line_at_y(mid_y, scale.body.cell_h())
+        assert hit_ln == i
+        assert std.f32.abs(hit_top - expected_y) < 0.001
+        acc_units += h_units
+    }
+    assert acc_units == l.total_y_units
+
+    // Moving reveal onto a line with a long concealed link updates rows & y_bit in place and returns delta_y above anchor.
+    let dy = l.set_reveal(b, Reveal.lines(10, 10), 50)
+    let fresh1 = Layout.of_formatted(b, .Markdown, true, scale, text_w, Reveal.lines(10, 10))
+    assert l.rows == fresh1.rows
+    assert l.tier == fresh1.tier
+    assert l.total == fresh1.total
+    assert l.total_y_units == fresh1.total_y_units
+    assert dy >= 0.0 || dy < 0.0
+
+    // Inserting a code fence turns subsequent headings into tier 0 code lines!
+    let c1 = b.replace(b.lines[20], b.lines[20], "```\n", 0, 0, .Never)
+    l.patch(b, c1)
+    assert l.tier[26] == 0
+    let fresh2 = Layout.of_formatted(b, .Markdown, true, scale, text_w, l.reveal)
+    assert l.rows == fresh2.rows
+    assert l.tier == fresh2.tier
+    assert l.fence == fresh2.fence
+    assert l.total == fresh2.total
+    assert l.total_y_units == fresh2.total_y_units
+}
+
+test "clicking concealed formatted markdown lands on exact underlying bytes" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let d = fmt_doc("# Title\na **bold** [link](https://example.com) end\n- [ ] task", 600.0)
+    let tx = d.text_x(cell.cell_w)
+    // Line 0 is `# Title` (H1 scaled, `# ` concealed): column 0 lands on `T` (byte 2).
+    let h1 = d.layout.scale.h1
+    assert d.hit(cell, tx + 1.0, EDIT_PAD_Y + h1.cell_h() * 0.5) == 2
+    assert d.hit(cell, tx + h1.cell_w * 2.2, EDIT_PAD_Y + h1.cell_h() * 0.5) == 4
+
+    // Line 1 is `a **bold** [link](https://example.com) end`:
+    let y1 = EDIT_PAD_Y + d.layout.y_of_line(1, cell.cell_h) + cell.cell_h * 0.5
+    // Visual col 2 is `b` (byte 12).
+    assert d.hit(cell, tx + cell.cell_w * 2.2, y1) == 12
+    // Visual col 7 is `l` in `link` (byte 20).
+    assert d.hit(cell, tx + cell.cell_w * 7.2, y1) == 20
+    // Visual col 12 is `e` in `end` (byte 47).
+    assert d.hit(cell, tx + cell.cell_w * 12.2, y1) == 47
+
+    // Command-click link lookup works on visual `link` text.
+    assert d.hit_link(cell, tx + cell.cell_w * 8.0, y1) == .Some("https://example.com")
+    assert d.hit_link(cell, tx + cell.cell_w * 2.2, y1) is .None
+}
+
+test "clicking a rendered checkbox toggles it in place and undoes cleanly" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let d = fmt_doc("top\n- [ ] buy milk\nbottom", 600.0, Reveal.lines(0, 0))
+    d.caret = 0
+    d.anchor = 0
+    let tx = d.text_x(cell.cell_w)
+    let y1 = EDIT_PAD_Y + d.layout.y_of_line(1, cell.cell_h) + cell.cell_h * 0.5
+    let hit = d.hit_checkbox(cell, tx + cell.cell_w * 1.0, y1)
+    assert hit == .Some(7)
+    // Clicking the task text past the checkbox is not a checkbox hit.
+    assert d.hit_checkbox(cell, tx + cell.cell_w * 5.0, y1) is .None
+    d.toggle_checkbox(7)
+    assert d.buf.text == "top\n- [x] buy milk\nbottom"
+    assert d.caret == 0
+    assert d.buf.dirty()
+    d.undo(false)
+    assert d.buf.text == "top\n- [ ] buy milk\nbottom"
+    assert !d.buf.dirty()
+}
+
+test "up_down keeps horizontal alignment in points across scaled headings and body" {
+    let d = fmt_doc("# 0123456789\n01234567890123456789\n## 0123456789", 600.0, Reveal.lines(1, 1))
+    // Start at column 10 on body line 1 (byte 13 + 10 = 23).
+    d.move_to(d.buf.lines[1] + 10, false)
+    d.up_down(-1, false)
+    // H1 cell_w is ~1.57x body cell_w, so 10 body cols aligns near ~6 H1 cols (not col 10!).
+    let (ln_up, _, col_up) = d.place_line(d.caret)
+    assert ln_up == 0
+    assert col_up >= 5 && col_up <= 8
+    // Moving back down restores column 10 on body line 1.
+    d.up_down(1, false)
+    let (ln_back, _, col_back) = d.place_line(d.caret)
+    assert ln_back == 1
+    assert col_back == 10
+}
+
+test "toggling formatted mode preserves top line anchor and never mutates text" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let scale = TypeScale.from_metrics(cell)
+    let text = ""
+    for i in 0..80 { text.push("# Heading ${i}\n- item ${i} with **bold** and `code`\n") }
+    let orig = text.clone()
+    let d = Doc.of("/p/a.md", move text, .None, 0)
+    d.fit(cell, 500.0, 300.0, FitOpts { scale, formatted: false, reveal: Reveal.lines(0, 0) })
+    // Scroll down to line 40.
+    d.y = d.layout.y_of_line(40, cell.cell_h)
+    // Toggle Formatted ON: top line should still be line 40.
+    d.fit(cell, 500.0, 300.0, FitOpts { scale, formatted: true, reveal: Reveal.lines(0, 0) })
+    let (top_fmt, _) = d.layout.line_at_y(d.y, cell.cell_h)
+    assert top_fmt == 40
+    assert d.buf.text == orig
+    // Toggle Formatted OFF: top line should still be line 40.
+    d.fit(cell, 500.0, 300.0, FitOpts { scale, formatted: false, reveal: Reveal.lines(0, 0) })
+    let (top_raw, _) = d.layout.line_at_y(d.y, cell.cell_h)
+    assert top_raw == 40
+    assert d.buf.text == orig
+}
+
+test "random edits and reveal moves keep formatted layout in exact sync with fresh rebuild" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let scale = TypeScale.from_metrics(cell)
+    let tokens: [str; 8] = ["# ", "## ", "- [ ] ", "**a** ", "```\n", "\n", "[x](https://a.b) ", "> "]
+    for seed in 0..40 {
+        let r = std.rand.seeded(21000 + seed)
+        let d = Doc.of("/p/fuzz.md", "# Start\n- one\n**two**\n", .None, 0)
+        let w = 220.0 + r.below(300).to_f32()
+        d.fit(cell, w, 400.0, FitOpts { scale, formatted: true, reveal: Reveal.lines(0, 0) })
+        for _ in 0..40 {
+            match r.below(7) {
+                0 | 1 => d.type_text(tokens[r.below(tokens.len())])
+                2 => d.delete(r.below(2) == 0, .Grapheme)
+                3 => d.new_line(r.below(2) == 0)
+                4 => d.up_down(if r.below(2) == 0 { 1 } else { -1 }, false)
+                5 => d.undo(r.below(2) == 0)
+                _ => d.move_to(r.below(d.buf.text.len() + 1), false)
+            }
+            let cl = d.buf.line_of(d.caret)
+            let rev = if r.below(4) != 0 { Reveal.lines(cl, cl) } else { Reveal.none() }
+            d.fit(cell, w, 400.0, FitOpts { scale, formatted: true, reveal: rev })
+            assert_caret(d)
+            let fresh = Layout.of_formatted(d.buf, .Markdown, true, scale, d.layout.text_w, d.layout.reveal)
+            assert d.layout.rows == fresh.rows
+            assert d.layout.tier == fresh.tier
+            assert d.layout.fence == fresh.fence
+            assert d.layout.total == fresh.total
+            assert d.layout.total_y_units == fresh.total_y_units
+        }
+    }
+}

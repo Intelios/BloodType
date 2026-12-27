@@ -83,6 +83,7 @@ priv fn editor_stamp(m: Model, a: Areas) -> u64 {
     h = mix_u64(h, m.icons_rev)
     h = mix_u64(h, focus_bits(m.focus))
     h = mix_bool(h, m.win_focused)
+    h = mix_bool(h, m.formatted)
     match m.find {
         .None => h = mix_u64(h, 0)
         .Some(q) => { h = mix_u64(h, 1); h = mix_str(h, q) }
@@ -107,7 +108,12 @@ priv fn editor_stamp(m: Model, a: Areas) -> u64 {
         h = mix_u64(h, d.layout.cols)
         h = mix_u64(h, d.layout.total)
         h = mix_bool(h, d.conflict)
-        h = mix_bool(h, d.md)
+        h = mix_u64(h, d.format.tag())
+        h = mix_bool(h, d.layout.formatted)
+        h = mix_bool(h, d.layout.reveal.active)
+        h = mix_u64(h, d.layout.reveal.from)
+        h = mix_u64(h, d.layout.reveal.to)
+        h = mix_u64(h, d.layout.total_y_units)
         h = mix_bool(h, d.find_valid)
         h = mix_u64(h, d.find_rev)
         h = mix_u64(h, d.find_hits.len())

@@ -57,6 +57,7 @@ enum Msg {
     CloseDoc(u64)
     Reload
     KeepMine
+    ToggleFormatted
 }
 
 struct Model {
@@ -78,7 +79,12 @@ struct Model {
     win_focused: bool = true
     look: Look
     metrics: ui.terminal.CellMetrics
+    scale: TypeScale = TypeScale.default()
     faces: Faces = Faces {}
+    /// Live Preview formatted mode for formattable documents (e.g. Markdown).
+    formatted: bool = false
+    /// Line anchored by the most recent click, consumed once by `fit` to avoid vertical jump.
+    click_anchor_line: Option<u64> = .None
     /// What the find bar is looking for, while it is open.
     find: Option<str> = .None
     /// Text an input method is still composing.

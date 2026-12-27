@@ -13,7 +13,7 @@ struct Doc {
     path: str
     name: str
     icon: str
-    md: bool
+    format: Format
     buf: TextBuf
     layout: Layout
     caret: u64 = 0
@@ -46,11 +46,15 @@ fn Doc.of(path: str, move text: str, stamp: Option<Stamp>, cols: u64 = 80) -> Do
     let windows = buf.lines.len() > 1 && buf.line_end(0) + 2 == buf.lines[1]
     let name = base_name(path)
     let icon = file_icon(name)
+    let format = format_of(path)
+    layout.format = format
     Doc {
-        path: path.clone(), name: move name, icon: move icon, md: is_markdown(path)
+        path: path.clone(), name: move name, icon: move icon, format
         buf: move buf, layout: move layout, stamp, eol: if windows { "\r\n" } else { "\n" }
     }
 }
+
+fn Doc.is_md(d: Doc) -> bool { d.format == .Markdown }
 
 fn Doc.selection(d: Doc) -> (u64, u64) { (std.num.min(d.caret, d.anchor), std.num.max(d.caret, d.anchor)) }
 
@@ -156,35 +160,68 @@ fn Doc.delete(mut d: Doc, right: bool, unit: ui.CaretUnit) {
     d.edit(std.num.min(at, d.caret), std.num.max(at, d.caret), "", join)
 }
 
+/// Line, wrapped row within the line, and visual column of caret position `at`.
+fn Doc.place_line(d: Doc, at: u64) -> (u64, u64, u64) {
+    let line = d.buf.line_of(at)
+    let from = d.buf.lines[line]
+    let end = d.buf.line_end(line)
+    let lv = d.layout.tier_of(line)
+    let cols = d.layout.cols_for(lv)
+    let starts: Vec<u64> = []
+    if d.layout.is_revealed(line) {
+        wrap_line(d.buf.text, from, end, cols, mut starts)
+        let k = starts.len() - 1
+        while k > 0 && starts[k] > at { k -= 1 }
+        let hang = if k > 0 { line_hang(d.buf.text, from, cols) } else { 0 }
+        return (line, k, cells(d.buf.text, starts[k], at, hang))
+    }
+    let segs: Vec<Seg> = []
+    let info = format_line(d.buf.text, from, end, d.layout.fence[line], d.format, .Concealed, cols, mut segs)
+    wrap_segs(d.buf.text, from, end, segs.view_of(), cols, info.hang, mut starts)
+    let k = starts.len() - 1
+    while k > 0 && starts[k] > at { k -= 1 }
+    let off = if k > 0 { info.hang } else { 0 }
+    (line, k, visual_col_of(d.buf.text, segs.view_of(), starts[k], at, off))
+}
+
 /// Row and column of the caret position `at`, counting wrapped rows from the top. Rows after the
 /// first sit at the line's indentation.
 fn Doc.place(d: Doc, at: u64) -> (u64, u64) {
-    let line = d.buf.line_of(at)
-    let starts: Vec<u64> = []
-    wrap_line(d.buf.text, d.buf.lines[line], d.buf.line_end(line), d.layout.cols, mut starts)
-    let k = starts.len() - 1
-    while k > 0 && starts[k] > at { k -= 1 }
-    let hang = if k > 0 { line_hang(d.buf.text, d.buf.lines[line], d.layout.cols) } else { 0 }
-    (d.layout.row_of(line) + k, cells(d.buf.text, starts[k], at, hang))
+    let (line, k, col) = d.place_line(at)
+    (d.layout.row_of(line) + k, col)
 }
 
 /// The caret position nearest to column `col` of row `row`.
 fn Doc.at_cell(d: Doc, row: u64, col: f32) -> u64 {
     let (line, first) = d.layout.line_at(row)
+    let from = d.buf.lines[line]
+    let end = d.buf.line_end(line)
+    let lv = d.layout.tier_of(line)
+    let cols = d.layout.cols_for(lv)
     let starts: Vec<u64> = []
-    wrap_line(d.buf.text, d.buf.lines[line], d.buf.line_end(line), d.layout.cols, mut starts)
+    if !d.layout.is_revealed(line) {
+        let segs: Vec<Seg> = []
+        let info = format_line(d.buf.text, from, end, d.layout.fence[line], d.format, .Concealed, cols, mut segs)
+        wrap_segs(d.buf.text, from, end, segs.view_of(), cols, info.hang, mut starts)
+        let k = std.num.min(row.saturating_sub(first), starts.len() - 1)
+        let last = k + 1 == starts.len()
+        let row_end = if last { end } else { starts[k + 1] }
+        let off = if k > 0 { info.hang } else { 0 }
+        return byte_at_visual_col(d.buf.text, segs.view_of(), starts[k], row_end, last, off, col)
+    }
+    wrap_line(d.buf.text, from, end, cols, mut starts)
     let k = std.num.min(row.saturating_sub(first), starts.len() - 1)
     let last = k + 1 == starts.len()
-    let end = if last { d.buf.line_end(line) } else { starts[k + 1] }
-    let hang = if k > 0 { line_hang(d.buf.text, d.buf.lines[line], d.layout.cols) } else { 0 }
+    let row_end = if last { end } else { starts[k + 1] }
+    let hang = if k > 0 { line_hang(d.buf.text, from, cols) } else { 0 }
     let want = std.f32.max(0.0, col - hang.to_f32())
     let at = starts[k]
     let c: u64 = 0
-    while at < end {
-        let cell = cell_at(d.buf.text, at, end, c + hang)
+    while at < row_end {
+        let cell = cell_at(d.buf.text, at, row_end, c + hang)
         if want < c.to_f32() + cell.width.to_f32() * 0.5 { break }
         // The very end of a wrapped row is the start of the next one, so stop just before it.
-        if cell.end >= end && !last { break }
+        if cell.end >= row_end && !last { break }
         c += cell.width
         at = cell.end
     }
@@ -198,12 +235,28 @@ fn Doc.row_edge(d: Doc, right: bool) -> u64 {
 }
 
 fn Doc.up_down(mut d: Doc, rows: i64, extend: bool) {
-    let (row, col) = d.place(d.caret)
-    let goal = d.goal ?? col.to_f32()
+    let (line, k, col) = d.place_line(d.caret)
+    let row = d.layout.row_of(line) + k
+    if !d.layout.formatted {
+        let goal = d.goal ?? col.to_f32()
+        let to = row.to_i64() + rows
+        let at = if to < 0 { 0 } else if to >= d.layout.total.to_i64() { d.buf.text.len() } else { d.at_cell(to.to_u64(), goal) }
+        d.move_to(at, extend)
+        d.goal = .Some(goal)
+        return
+    }
+    // Keep horizontal goal in points so vertical movement stays aligned across H1/H2/H3 and body text.
+    let cur_cw = d.layout.scale.tier(d.layout.tier_of(line)).cell_w
+    let goal_pt = d.goal ?? (col.to_f32() * cur_cw)
     let to = row.to_i64() + rows
-    let at = if to < 0 { 0 } else if to >= d.layout.total.to_i64() { d.buf.text.len() } else { d.at_cell(to.to_u64(), goal) }
+    let at = if to < 0 { 0 } else if to >= d.layout.total.to_i64() { d.buf.text.len() } else {
+        let to_row = to.to_u64()
+        let (dest_line, _) = d.layout.line_at(to_row)
+        let dest_cw = d.layout.scale.tier(d.layout.tier_of(dest_line)).cell_w
+        d.at_cell(to_row, if dest_cw > 0.0 { goal_pt / dest_cw } else { 0.0 })
+    }
     d.move_to(at, extend)
-    d.goal = .Some(goal)
+    d.goal = .Some(goal_pt)
 }
 
 fn Doc.select_all(mut d: Doc) {
@@ -225,9 +278,64 @@ fn Doc.text_x(d: Doc, cell_w: f32) -> f32 { (d.digits() + 3).to_f32() * cell_w }
 
 /// The caret position under a point measured from the top left of the text area.
 fn Doc.hit(d: Doc, cell: ui.terminal.CellMetrics, x: f32, y: f32) -> u64 {
-    let row = std.f32.max(0.0, (y + d.y - EDIT_PAD_Y) / cell.cell_h).to_u64()
-    if row >= d.layout.total { return d.buf.text.len() }
-    d.at_cell(row, std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / cell.cell_w))
+    if !d.layout.formatted {
+        let row = std.f32.max(0.0, (y + d.y - EDIT_PAD_Y) / cell.cell_h).to_u64()
+        if row >= d.layout.total { return d.buf.text.len() }
+        return d.at_cell(row, std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / cell.cell_w))
+    }
+    let y_doc = std.f32.max(0.0, y + d.y - EDIT_PAD_Y)
+    if y_doc >= d.layout.total_y(cell.cell_h) { return d.buf.text.len() }
+    let (line, line_top) = d.layout.line_at_y(y_doc, cell.cell_h)
+    let tm = d.layout.scale.tier(d.layout.tier_of(line))
+    let sub = std.num.min(((y_doc - line_top) / tm.cell_h()).to_u64(), d.layout.rows[line].to_u64().saturating_sub(1))
+    let row = d.layout.row_of(line) + sub
+    let col = std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / tm.cell_w)
+    d.at_cell(row, col)
+}
+
+/// If `(x, y)` sits on a rendered task checkbox of a concealed Markdown line, returns the byte
+/// offset of the `' '` / `'x'` inside `[ ]` / `[x]`.
+fn Doc.hit_checkbox(d: Doc, cell: ui.terminal.CellMetrics, x: f32, y: f32) -> Option<u64> {
+    if !d.layout.formatted || !d.is_md() || d.layout.rows.is_empty() { return .None }
+    let y_doc = y + d.y - EDIT_PAD_Y
+    if y_doc < 0.0 || y_doc >= d.layout.total_y(cell.cell_h) { return .None }
+    let (line, line_top) = d.layout.line_at_y(y_doc, cell.cell_h)
+    if d.layout.is_revealed(line) { return .None }
+    let tm = d.layout.scale.tier(d.layout.tier_of(line))
+    if y_doc - line_top >= tm.cell_h() { return .None }
+    let from = d.buf.lines[line]
+    let end = d.buf.line_end(line)
+    let .Some((lead, x_byte, _)) = checkbox_at(d.buf.text, from, end, d.layout.fence[line]) else { return .None }
+    let bx = d.text_x(cell.cell_w) + lead.to_f32() * tm.cell_w
+    if x >= bx - 2.0 && x < bx + CHECKBOX_CELLS.to_f32() * tm.cell_w { .Some(x_byte) } else { .None }
+}
+
+/// Toggles `[ ]` ↔ `[x]` at `x_byte` in place (undoable via `⌘Z`, keeping caret & scroll steady).
+fn Doc.toggle_checkbox(mut d: Doc, x_byte: u64) {
+    if x_byte >= d.buf.text.len() { return }
+    let cur = d.buf.text.byte(x_byte)
+    if cur != ' ' && cur != 'x' && cur != 'X' { return }
+    let next = if cur == ' ' { "x" } else { " " }
+    let caret = d.caret
+    let anchor = d.anchor
+    d.edit(x_byte, x_byte + 1, next, .Never)
+    d.caret = d.buf.snap(caret)
+    d.anchor = d.buf.snap(anchor)
+    d.reveal = false
+}
+
+/// If `(x, y)` lies on a Markdown link `[label](url)` or bare URL, returns the URL.
+fn Doc.hit_link(d: Doc, cell: ui.terminal.CellMetrics, x: f32, y: f32) -> Option<str> {
+    if !d.is_md() || d.layout.rows.is_empty() { return .None }
+    let y_doc = y + d.y - EDIT_PAD_Y
+    if y_doc < 0.0 || y_doc >= d.layout.total_y(cell.cell_h) { return .None }
+    let (line, _) = d.layout.line_at_y(y_doc, cell.cell_h)
+    let at = d.hit(cell, x, y)
+    let from = d.buf.lines[line]
+    let end = d.buf.line_end(line)
+    if at < from || at > end { return .None }
+    let probe = if at == end && end > from { at - 1 } else { at }
+    link_url_at(d.buf.text, from, end, d.layout.fence[line], probe)
 }
 
 /// Selects the word at `at`, or the whole line when `whole` is set.
@@ -255,13 +363,13 @@ priv fn Doc.in_fence(d: Doc, line: u64) -> bool {
 
 /// The markdown list item on `line`, if this is a markdown file and `line` is not in a code block.
 priv fn Doc.list_at(d: Doc, line: u64) -> Option<(u64, u64)> {
-    if d.md && !d.in_fence(line) { list_item(d.buf.text, d.buf.lines[line], d.buf.line_end(line)) } else { .None }
+    if d.is_md() && !d.in_fence(line) { list_item(d.buf.text, d.buf.lines[line], d.buf.line_end(line)) } else { .None }
 }
 
 /// Whether `first..=last` is a markdown list block (at least one list item, and no unindented
 /// plain text or code block lines), so Tab and Shift+Tab move it by two spaces instead of four.
 priv fn Doc.is_list_block(d: Doc, first: u64, last: u64) -> bool {
-    if !d.md { return false }
+    if !d.is_md() { return false }
     let has_item = false
     for i in first..last + 1 {
         let start = d.buf.lines[i]
@@ -404,33 +512,57 @@ fn carry(at: u64, head: u64, old: u64, new: u64, tail: u64) -> u64 {
     if at <= head { at } else if at >= old - tail { new - (old - at) } else { head }
 }
 
-fn Doc.height(d: Doc, cell_h: f32) -> f32 { d.layout.total.to_f32() * cell_h + EDIT_PAD_Y * 2.0 }
+/// Parameters for `Doc.fit` controlling Formatted mode and Live Preview reveal.
+struct FitOpts {
+    scale: TypeScale = TypeScale.default()
+    formatted: bool = false
+    reveal: Reveal = Reveal {}
+    anchor: Option<u64> = .None
+}
 
-/// Wraps to the space there is and keeps the scroll position sensible. Runs before each frame.
-fn Doc.fit(mut d: Doc, cell: ui.terminal.CellMetrics, w: f32, h: f32) {
-    let cols = std.num.max(8, std.f32.max(0.0, (w - d.text_x(cell.cell_w) - EDIT_PAD_X) / cell.cell_w).to_u64())
-    if cols != d.layout.cols {
+fn Doc.height(d: Doc, cell_h: f32) -> f32 { d.layout.total_y(cell_h) + EDIT_PAD_Y * 2.0 }
+
+/// Wraps to the space there is, syncs Formatted mode and Live Preview revealed lines, and keeps
+/// the scroll position steady across resizes, toggles and active-line reveal.
+fn Doc.fit(mut d: Doc, cell: ui.terminal.CellMetrics, w: f32, h: f32, opts: FitOpts = FitOpts {}) {
+    let want_fmt = opts.formatted && d.format.supports_formatted()
+    let text_w = std.f32.max(8.0 * cell.cell_w, w - d.text_x(cell.cell_w) - EDIT_PAD_X)
+    let cols = std.num.max(8, (text_w / cell.cell_w).to_u64())
+    let need_rebuild = d.layout.cols == 0
+        || d.layout.formatted != want_fmt
+        || (!want_fmt && d.layout.cols != cols)
+        || (want_fmt && (std.f32.abs(d.layout.text_w - text_w) > 0.5 || d.layout.scale != opts.scale))
+    if need_rebuild {
         if d.layout.cols == 0 {
-            d.layout = Layout.of(d.buf, cols)
+            d.layout = Layout.of_formatted(d.buf, d.format, want_fmt, opts.scale, text_w, opts.reveal)
         } else {
-            // Keep the same line at the top while the width changes.
-            let (line, first) = d.layout.line_at((d.y / cell.cell_h).to_u64())
-            let within = d.y - first.to_f32() * cell.cell_h
-            d.layout = Layout.of(d.buf, cols)
-            if d.y > 0.0 { d.y = d.layout.row_of(line).to_f32() * cell.cell_h + std.f32.min(within, cell.cell_h) }
+            // Keep the same line at the top while the width or format mode changes.
+            let (line, line_top) = d.layout.line_at_y(d.y, cell.cell_h)
+            let within = std.f32.max(0.0, d.y - line_top)
+            d.layout = Layout.of_formatted(d.buf, d.format, want_fmt, opts.scale, text_w, opts.reveal)
+            if d.y > 0.0 {
+                let row_h = if want_fmt { d.layout.scale.tier(d.layout.tier_of(line)).cell_h() } else { cell.cell_h }
+                d.y = d.layout.y_of_line(line, cell.cell_h) + std.f32.min(within, row_h)
+            }
         }
+    } else if want_fmt {
+        let anchor = match opts.anchor {
+            .Some(ln) => ln
+            .None => { let (top_ln, _) = d.layout.line_at_y(d.y, cell.cell_h); top_ln }
+        }
+        let dy = d.layout.set_reveal(d.buf, opts.reveal, anchor)
+        if dy != 0.0 { d.y = std.f32.max(0.0, d.y + dy) }
     }
     if d.reveal {
         d.reveal = false
-        let (row, _) = d.place(d.caret)
-        let top = row.to_f32() * cell.cell_h
+        let (line, sub, _) = d.place_line(d.caret)
+        let row_h = if d.layout.formatted { d.layout.scale.tier(d.layout.tier_of(line)).cell_h() } else { cell.cell_h }
+        let top = d.layout.y_of_line(line, cell.cell_h) + sub.to_f32() * row_h
         if top < d.y { d.y = top }
-        if top + cell_h_pad(cell) > d.y + h { d.y = top + cell_h_pad(cell) - h }
+        if top + row_h + EDIT_PAD_Y * 2.0 > d.y + h { d.y = top + row_h + EDIT_PAD_Y * 2.0 - h }
     }
     d.y = clamp_scroll(d.y, d.height(cell.cell_h), h)
 }
-
-priv fn cell_h_pad(cell: ui.terminal.CellMetrics) -> f32 { cell.cell_h + EDIT_PAD_Y * 2.0 }
 
 /// The next place `what` appears at or after `from`, ignoring the case of plain letters.
 fn find_text(s: str, what: str, from: u64) -> Option<u64> {
