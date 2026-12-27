@@ -1,0 +1,19 @@
+/// Window event-loop edges that don't need a window.
+namespace bloodtype
+
+priv fn press(button_bits: u32) -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: button_bits << ui.engine.BUTTON_SHIFT, a: 0, b: 0, t_ns: 0 }
+}
+
+test "left, right and middle pointer presses are told apart" {
+    assert left_pointer_press(press(0u32))
+    assert !left_pointer_press(press(1u32))
+    assert !left_pointer_press(press(2u32))
+    // A reserved button value decodes the same way upstream does: as left.
+    assert left_pointer_press(press(3u32))
+}
+
+test "pointer moves are never treated as a button press" {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 0, b: 0, t_ns: 0 }
+    assert left_pointer_press(ev)
+}

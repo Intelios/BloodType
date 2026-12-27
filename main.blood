@@ -324,7 +324,13 @@ fn App.shortcut(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) 
     true
 }
 
+/// Blood 0.0.25 sends right and middle button presses as well; right-click is unsupported.
+fn left_pointer_press(ev: ui.engine.HostEvent) -> bool {
+    (ev.kind != ui.engine.EV_DOWN && ev.kind != ui.engine.EV_UP) || ui.engine.button_from_mods(ev.mods) == ui.Button.Left
+}
+
 fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) needs { Sys } {
+    if !left_pointer_press(ev) { return }
     let a = areas(app.m)
     app.x = ev.a.to_f32() / 16.0
     app.y = ev.b.to_f32() / 16.0

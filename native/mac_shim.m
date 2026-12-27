@@ -1,4 +1,4 @@
-// The few macOS pieces Blood v0.0.20 has no API for. Each one posts to the window's event queue,
+// The few macOS pieces Blood v0.0.25 has no API for. Each one posts to the window's event queue,
 // so nothing here needs a thread or a timer.
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>

@@ -383,15 +383,27 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(m.look.bg), clip_children: true })
     v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
         v.row("main", ui.Box.fill()) { mut v =>
-            v.memo("rail", rail_stamp(m)) { mut v => draw_rail(m, mut v) }
+            if v.begin_memo("rail", rail_stamp(m)) is .Some(g) {
+                draw_rail(m, mut v)
+                v.end_memo(move g)
+            }
             if m.left_open {
-                v.memo("left", left_stamp(m, a)) { mut v => draw_left(m, a, mut v) }
+                if v.begin_memo("left", left_stamp(m, a)) is .Some(g) {
+                    draw_left(m, a, mut v)
+                    v.end_memo(move g)
+                }
                 rule(mut v, m.look, "div_left")
             }
-            v.memo("editor", editor_stamp(m, a)) { mut v => draw_editor(m, a, mut v) }
+            if v.begin_memo("editor", editor_stamp(m, a)) is .Some(g) {
+                draw_editor(m, a, mut v)
+                v.end_memo(move g)
+            }
             if m.term_open {
                 rule(mut v, m.look, "div_term")
-                v.memo("term", term_stamp(m, a)) { mut v => draw_term(m, a, mut v) }
+                if v.begin_memo("term", term_stamp(m, a)) is .Some(g) {
+                    draw_term(m, a, mut v)
+                    v.end_memo(move g)
+                }
             }
         }
         if m.hover is .Some(i) && i < m.projects.len() { draw_tile_name(m, i, mut v) }

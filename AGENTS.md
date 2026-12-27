@@ -8,7 +8,7 @@ A macOS app that replaces Zed for one person: swap projects in one click, edit m
 
 Written in [Blood](https://github.com/anomalyco/blood), a very new pre-alpha language. You probably don't know it, and it changes daily, so look things up instead of guessing.
 
-- Pinned to **0.0.20** in `package.blood`. Read the docs and source at [that tag](https://github.com/anomalyco/blood/tree/v0.0.20), not the default branch. Don't upgrade unless asked.
+- Pinned to **0.0.25** in `package.blood`. Read the docs and source at [that tag](https://github.com/anomalyco/blood/tree/v0.0.25), not the default branch. Don't upgrade unless asked.
 - `blood guide` covers the language, `blood guide std` the standard library, `blood guide list` everything else.
 - `blood show` and `blood map` look up symbols. For UI questions, read `pkg/ui` in the Blood repo. `apps/bterm` is a full terminal app built on the same parts.
 - The compiler is at `~/.blood/bin/blood` if it isn't on your PATH.
