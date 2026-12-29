@@ -39,6 +39,14 @@ priv fn rail_stamp(m: Model) -> u64 {
         h = mix_str(h, p.name)
         h = mix_str(h, p.initials)
     }
+    match m.rail_drag {
+        .Some(d) if d.dragging => {
+            h = mix_u64(h, 1)
+            h = mix_u64(h, d.from)
+            h = mix_u64(h, d.to)
+        }
+        _ => h = mix_u64(h, 0)
+    }
     h
 }
 
@@ -412,7 +420,8 @@ fn draw(m: Model, mut v: ui.View<Msg>) {
                 }
             }
         }
-        if m.hover is .Some(i) && i < m.projects.len() { draw_tile_name(m, i, mut v) }
+        if m.rail_drag is .Some(d) && d.dragging { draw_drag_tile(m, d, mut v) }
+        else if m.hover is .Some(i) && i < m.projects.len() { draw_tile_name(m, i, mut v) }
         if !m.notice.is_empty() { draw_notice(m, mut v) }
     }
 }

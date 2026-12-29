@@ -33,3 +33,41 @@ test "closing an item keeps the same neighbour in view" {
     assert after_close(1, 2, 2) == 1
     assert after_close(0, 0, 0) == 0
 }
+
+test "reordering projects moves the project and keeps the same one active" {
+    // Move active project forward: [a, b, c, d] -> [b, c, a, d]
+    let m = test_model(["/a", "/b", "/c", "/d"])
+    m.active = 0
+    assert m.move_project(0, 2)
+    assert m.projects[0].path == "/b"
+    assert m.projects[1].path == "/c"
+    assert m.projects[2].path == "/a"
+    assert m.projects[3].path == "/d"
+    assert m.active == 2
+
+    // Move an inactive project across the active project downward: [b, c, a, d] -> [c, a, d, b]
+    assert m.move_project(0, 3)
+    assert m.projects[0].path == "/c"
+    assert m.projects[1].path == "/a"
+    assert m.projects[2].path == "/d"
+    assert m.projects[3].path == "/b"
+    assert m.active == 1
+
+    // Move an inactive project across the active project upward: [c, a, d, b] -> [b, c, a, d]
+    assert m.move_project(3, 0)
+    assert m.projects[0].path == "/b"
+    assert m.projects[1].path == "/c"
+    assert m.projects[2].path == "/a"
+    assert m.projects[3].path == "/d"
+    assert m.active == 2
+
+    // Move the active project backward: [b, c, a, d] -> [b, a, c, d]
+    assert m.move_project(2, 1)
+    assert m.projects[1].path == "/a"
+    assert m.active == 1
+
+    // No-ops and out-of-bounds leave order untouched.
+    assert !m.move_project(1, 1)
+    assert !m.move_project(4, 0)
+    assert !m.move_project(0, 4)
+}

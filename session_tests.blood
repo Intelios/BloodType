@@ -81,3 +81,21 @@ test "formatted mode preference round-trips through session json" {
         assert !back2.formatted
     }
 }
+
+test "reordered projects persist their new order and active project in session json" {
+    provide { std.sys.MemFs } {
+        let m = test_model(["/a", "/b", "/c"])
+        m.projects[0].color = 2
+        m.projects[1].color = 5
+        m.projects[2].color = 7
+        m.active = 0
+        assert m.move_project(0, 2)
+        let back = round_trip(m)?
+        assert back.projects.len() == 3
+        assert back.projects[0].path == "/b"
+        assert back.projects[1].path == "/c"
+        assert back.projects[2].path == "/a"
+        assert back.projects[2].color == 2
+        assert back.active == 2
+    }
+}

@@ -1,0 +1,111 @@
+/// Drag-and-drop reordering in the project rail.
+namespace bloodtype
+
+test "slot_project places every non-dragged project cleanly around the drop slot" {
+    for from in 0u64..4 {
+        for to in 0u64..4 {
+            let m = test_model(["/a", "/b", "/c", "/d"])
+            let _ = m.move_project(from, to)
+            for slot in 0u64..4 {
+                match slot_project(from, to, slot) {
+                    .None => assert slot == to
+                    .Some(orig) => {
+                        let expected = if orig == 0 { "/a" } else if orig == 1 { "/b" } else if orig == 2 { "/c" } else { "/d" }
+                        assert m.projects[slot].path == expected
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "clicking a rail tile switches project even with tiny hand movement" {
+    let m = test_model(["/a", "/b", "/c"])
+    let x = RAIL_W * 0.5
+    let y = tile_y(m, 1) + TILE * 0.5
+    m.rail_press(1, x, y)
+    assert !m.rail_move(x + 1.5, y + 2.0)
+    assert !m.is_dragging_rail()
+    assert m.rail_release(x + 1.5, y + 2.0) == .Some(.ShowProject(1))
+    assert m.rail_drag is .None
+}
+
+test "dragging a tile past the threshold reorders without switching projects" {
+    let m = test_model(["/a", "/b", "/c", "/d"])
+    m.active = 0
+    m.hover = .Some(1)
+    let x = RAIL_W * 0.5
+    let y1 = tile_y(m, 1) + TILE * 0.5
+    let y3 = tile_y(m, 3) + TILE * 0.5
+    m.rail_press(1, x, y1)
+    // Dragging down to slot 3 (even if pointer drifts right of the rail) tracks slot 3.
+    assert m.rail_move(RAIL_W + 40.0, y3)
+    assert m.is_dragging_rail()
+    assert m.hover is .None
+    assert m.rail_drag is .Some(d) && d.from == 1 && d.to == 3
+    let msg = m.rail_release(RAIL_W + 40.0, y3)
+    assert msg == .Some(.MoveProject(1, 3))
+    assert m.rail_drag is .None
+}
+
+test "dragging a tile back to its original slot is a no-op, not a click" {
+    let m = test_model(["/a", "/b", "/c"])
+    let x = RAIL_W * 0.5
+    let y1 = tile_y(m, 1) + TILE * 0.5
+    let y2 = tile_y(m, 2) + TILE * 0.5
+    m.rail_press(1, x, y1)
+    assert m.rail_move(x, y2)
+    assert m.is_dragging_rail()
+    let _ = m.rail_move(x, y1)
+    assert m.rail_release(x, y1) is .None
+}
+
+test "single project never enters drag mode and cancels click if released off-tile" {
+    let m = test_model(["/a"])
+    let x = RAIL_W * 0.5
+    let y = tile_y(m, 0) + TILE * 0.5
+    m.rail_press(0, x, y)
+    assert !m.rail_move(x, y + 60.0)
+    assert !m.is_dragging_rail()
+    assert m.rail_release(x, y + 60.0) is .None
+}
+
+test "drop slot clamps above the top bar, below the last tile, and tracks rail scroll" {
+    let m = test_model(["/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"])
+    m.h = 260.0
+    assert m.rail_drop_slot(0.0, TILE * 0.5) == 0
+    assert m.rail_drop_slot(2000.0, TILE * 0.5) == 9
+    // Scroll down and verify drag resync follows the scrolled list.
+    m.scroll_rail(88.0)
+    let x = RAIL_W * 0.5
+    let y = tile_y(m, 3) + TILE * 0.5
+    m.rail_press(3, x, y)
+    assert m.rail_move(x, y + 10.0)
+    assert m.rail_drag is .Some(d) && d.to == 3
+    m.scroll_rail(88.0)
+    m.rail_drag_resync()
+    assert m.rail_drag is .Some(d) && d.to == 5
+}
+
+test "edge auto-scroll only activates when dragging at an edge with room to scroll" {
+    let m = test_model(["/0", "/1", "/2", "/3", "/4", "/5", "/6", "/7", "/8", "/9"])
+    m.h = 260.0
+    assert m.rail_drag_scroll_step() == 0.0
+    let x = RAIL_W * 0.5
+    let y = tile_y(m, 0) + TILE * 0.5
+    m.rail_press(0, x, y)
+    // Not dragging yet -> 0.
+    assert m.rail_drag_scroll_step() == 0.0
+    // Drag near bottom edge -> positive scroll step.
+    assert m.rail_move(x, m.h - 6.0)
+    assert m.rail_drag_scroll_step() > 0.0
+    // Drag near top while already at scroll 0 -> 0.
+    let _ = m.rail_move(x, BAR_H + 6.0)
+    assert m.rail_drag_scroll_step() == 0.0
+    // Scroll down, then near top -> negative scroll step.
+    m.scroll_rail(80.0)
+    assert m.rail_drag_scroll_step() < 0.0
+    // Cancel clears drag and stops edge scrolling.
+    assert m.cancel_rail_drag()
+    assert m.rail_drag_scroll_step() == 0.0
+}

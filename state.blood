@@ -48,6 +48,7 @@ enum Msg {
     ShowProject(u64)
     AddProject
     CloseProject(u64)
+    MoveProject(u64, u64)
     ShowTerm(u64)
     NewTerm
     CloseTerm(u64)
@@ -60,6 +61,24 @@ enum Msg {
     ToggleFormatted
 }
 
+/// In-flight press or drag on a project tile in the rail.
+@derive(Copy, Eq)
+struct RailDrag {
+    /// Original index in `m.projects` of the grabbed tile.
+    from: u64
+    /// Target slot index where the tile will land on release.
+    to: u64
+    /// Pointer coordinates at press time (for drag threshold).
+    start_x: f32
+    start_y: f32
+    /// Current pointer y in window coordinates.
+    y: f32
+    /// Pointer offset from the tile's top at press time.
+    offset_y: f32
+    /// True once pointer movement crossed the drag threshold.
+    dragging: bool = false
+}
+
 struct Model {
     projects: Vec<Project> = []
     active: u64 = 0
@@ -67,9 +86,10 @@ struct Model {
     h: f32
     left_w: f32 = LEFT_W
     term_w: f32 = TERM_W
-    /// How far the project strip is scrolled, and the tile under the pointer.
+    /// How far the project strip is scrolled, the tile under the pointer, and any drag in progress.
     rail_y: f32 = 0.0
     hover: Option<u64> = .None
+    rail_drag: Option<RailDrag> = .None
     icons: Map<str, ui.ImageId> = Map.new()
     /// Bumped whenever an icon or symbol image is uploaded, replaced, or cleared.
     icons_rev: u64 = 0
@@ -155,6 +175,34 @@ fn Project.at(path: str) -> Project {
 }
 
 fn Model.has_project(m: Model) -> bool { m.active < m.projects.len() }
+
+fn Model.is_dragging_rail(m: Model) -> bool {
+    match m.rail_drag { .Some(d) => d.dragging, .None => false }
+}
+
+/// Moves the project at `from` to index `to`, keeping the same project active.
+fn Model.move_project(mut m: Model, from: u64, to: u64) -> bool {
+    let n = m.projects.len()
+    if from >= n || to >= n || from == to { return false }
+    if from < to {
+        let i = from
+        while i < to {
+            m.projects.swap(i, i + 1)
+            i += 1
+        }
+        if m.active == from { m.active = to }
+        else if m.active > from && m.active <= to { m.active -= 1 }
+    } else {
+        let i = from
+        while i > to {
+            m.projects.swap(i, i - 1)
+            i -= 1
+        }
+        if m.active == from { m.active = to }
+        else if m.active >= to && m.active < from { m.active += 1 }
+    }
+    true
+}
 
 /// The index of the file on screen in the active project.
 fn Model.shown_doc(m: Model) -> Option<u64> {

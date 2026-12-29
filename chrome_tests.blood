@@ -111,3 +111,42 @@ test "format toggle button shows on markdown files, toggles mode, and hides on p
     click(mut w, mut m, a.editor.x + a.editor.w - 18.0, BAR_H * 0.5)
     assert m.pending.is_empty()
 }
+
+test "rail drag invalidates rail_stamp, renders in dark and light, and stays clickable after drop" {
+    let m = test_model(["/a", "/b", "/c", "/d"])
+    m.active = 1
+    let idle = rail_stamp(m)
+    let x = RAIL_W * 0.5
+    m.rail_press(1, x, tile_y(m, 1) + TILE * 0.5)
+    // Before crossing threshold, rail_stamp does not change.
+    assert rail_stamp(m) == idle
+
+    assert m.rail_move(x, tile_y(m, 3) + TILE * 0.5)
+    let at_3 = rail_stamp(m)
+    assert at_3 != idle
+
+    let w = stage(m)
+    // Also render in Light mode and while dragging an inactive tile.
+    m.look = Look.light()
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let _ = m.cancel_rail_drag()
+    m.rail_press(0, x, tile_y(m, 0) + TILE * 0.5)
+    assert m.rail_move(x, tile_y(m, 2) + TILE * 0.5)
+    assert rail_stamp(m) != at_3
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+
+    // Complete reorder and verify clicking the reordered rail targets the new index.
+    let msg = m.rail_release(x, tile_y(m, 2) + TILE * 0.5)
+    assert msg == .Some(.MoveProject(0, 2))
+    assert m.move_project(0, 2)
+    assert m.projects[2].path == "/a"
+    assert m.active == 0
+    m.look = Look.dark()
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    click(mut w, mut m, x, tile_y(m, 2) + TILE * 0.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .ShowProject(2)
+}

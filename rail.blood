@@ -4,10 +4,21 @@ namespace bloodtype
 const RAIL_W: f32 = 54.0
 const TILE: f32 = 36.0
 const TILE_GAP: f32 = 8.0
+const RAIL_DRAG_THRESHOLD: f32 = 4.0
+const RAIL_SCROLL_EDGE: f32 = 36.0
 
 const TILE_COLORS: [u32; 8] = [0x3D6FD9, 0xC8453B, 0x3A8A45, 0x8A55CC, 0xC2761B, 0x1C8789, 0xBF4589, 0x637083]
 
 fn tile_color(i: u64) -> ui.Color { rgb(TILE_COLORS[i % TILE_COLORS.len()]) }
+
+priv fn blend_over(fg: ui.Color, a: f32, bg: ui.Color) -> ui.Color {
+    let inv = 1.0 - a
+    ui.Color { r: fg.r * a + bg.r * inv, g: fg.g * a + bg.g * inv, b: fg.b * a + bg.b * inv, a: 1.0 }
+}
+
+priv fn tile_label(p: Project) -> str {
+    if p.initials.is_empty() { initials(p.name) } else { p.initials.clone() }
+}
 
 /// The colour the fewest projects use so far.
 fn Model.free_color(m: Model) -> u64 {
@@ -66,9 +77,109 @@ fn Model.tile_at(m: Model, x: f32, y: f32) -> Option<u64> {
     .None
 }
 
-fn Model.scroll_rail(mut m: Model, by: f32) {
+fn Model.rail_max_scroll(m: Model) -> f32 {
     let content = (m.projects.len() + 1).to_f32() * (TILE + TILE_GAP) + TILE_GAP
-    m.rail_y = clamp_scroll(m.rail_y + by, content, m.h - BAR_H)
+    std.f32.max(0.0, content - (m.h - BAR_H))
+}
+
+fn Model.scroll_rail(mut m: Model, by: f32) {
+    m.rail_y = clamp(m.rail_y + by, 0.0, m.rail_max_scroll())
+}
+
+/// Target slot index in `0..m.projects.len()` for a tile dragged with pointer at `y`.
+fn Model.rail_drop_slot(m: Model, y: f32, offset_y: f32) -> u64 {
+    if m.projects.is_empty() { return 0 }
+    let pitch = TILE + TILE_GAP
+    let center = y - offset_y + TILE * 0.5
+    let rel = center - (BAR_H + TILE_GAP * 0.5 - m.rail_y)
+    if !(rel > 0.0) { return 0 }
+    let max = m.projects.len() - 1
+    let idx = rel / pitch
+    if idx >= max.to_f32() { max } else { idx.to_u64() }
+}
+
+/// Which project sits in visual `slot` while `from` is being dragged over `to`,
+/// or `.None` for the vacant drop slot at `to`.
+fn slot_project(from: u64, to: u64, slot: u64) -> Option<u64> {
+    if slot == to { return .None }
+    if from < to && slot >= from && slot < to { return .Some(slot + 1) }
+    if from > to && slot > to && slot <= from { return .Some(slot - 1) }
+    .Some(slot)
+}
+
+/// Scroll delta per frame while dragging near the top or bottom edge of an overflowing rail.
+fn Model.rail_drag_scroll_step(m: Model) -> f32 {
+    let .Some(d) = m.rail_drag else { return 0.0 }
+    if !d.dragging { return 0.0 }
+    let max_y = m.rail_max_scroll()
+    if max_y <= 0.0 { return 0.0 }
+    if d.y < BAR_H + RAIL_SCROLL_EDGE && m.rail_y > 0.0 {
+        let t = clamp((BAR_H + RAIL_SCROLL_EDGE - d.y) / RAIL_SCROLL_EDGE, 0.15, 1.5)
+        return -t * 10.0
+    }
+    if d.y > m.h - RAIL_SCROLL_EDGE && m.rail_y < max_y {
+        let t = clamp((d.y - (m.h - RAIL_SCROLL_EDGE)) / RAIL_SCROLL_EDGE, 0.15, 1.5)
+        return t * 10.0
+    }
+    0.0
+}
+
+/// Starts a press on project tile `i`.
+fn Model.rail_press(mut m: Model, i: u64, x: f32, y: f32) {
+    if i >= m.projects.len() { return }
+    m.rail_drag = .Some(RailDrag {
+        from: i, to: i, start_x: x, start_y: y, y, offset_y: y - tile_y(m, i), dragging: false
+    })
+}
+
+/// Updates an in-flight press or drag as the pointer moves. Returns true when display state changed.
+fn Model.rail_move(mut m: Model, x: f32, y: f32) -> bool {
+    let .Some(d) = m.rail_drag else { return false }
+    if d.from >= m.projects.len() { m.rail_drag = .None; return true }
+    let was = d
+    d.y = y
+    if !d.dragging && m.projects.len() > 1 {
+        let dx = x - d.start_x
+        let dy = y - d.start_y
+        if dx * dx + dy * dy >= RAIL_DRAG_THRESHOLD * RAIL_DRAG_THRESHOLD {
+            d.dragging = true
+            m.hover = .None
+        }
+    }
+    if d.dragging {
+        d.to = m.rail_drop_slot(y, d.offset_y)
+    }
+    m.rail_drag = .Some(d)
+    d.dragging && (d.y != was.y || d.to != was.to || !was.dragging)
+}
+
+/// Recomputes the drop slot after the rail scrolls or resizes during a drag.
+fn Model.rail_drag_resync(mut m: Model) {
+    let .Some(d) = m.rail_drag else { return }
+    if !d.dragging { return }
+    if d.from >= m.projects.len() { m.rail_drag = .None; return }
+    d.to = m.rail_drop_slot(d.y, d.offset_y)
+    m.rail_drag = .Some(d)
+}
+
+/// Finishes a rail press or drag, returning the action to run (switch or reorder), if any.
+fn Model.rail_release(mut m: Model, x: f32, y: f32) -> Option<Msg> {
+    let .Some(d) = m.rail_drag else { return .None }
+    m.rail_drag = .None
+    if d.from >= m.projects.len() { return .None }
+    if d.dragging {
+        let to = m.rail_drop_slot(y, d.offset_y)
+        if to != d.from { .Some(.MoveProject(d.from, to)) } else { .None }
+    } else {
+        if m.tile_at(x, y) == .Some(d.from) { .Some(.ShowProject(d.from)) } else { .None }
+    }
+}
+
+/// Cancels an in-flight drag without changing project order. Returns true if a drag was visible.
+fn Model.cancel_rail_drag(mut m: Model) -> bool {
+    let was = m.is_dragging_rail()
+    m.rail_drag = .None
+    was
 }
 
 /// Brings the active project's tile into view.
@@ -80,6 +191,10 @@ fn Model.reveal_tile(mut m: Model) {
 
 fn draw_rail(m: Model, mut v: ui.View<Msg>) {
     let look = m.look
+    let dragging: Option<RailDrag> = match m.rail_drag {
+        .Some(d) if d.dragging && d.from < m.projects.len() && d.to < m.projects.len() => .Some(d)
+        _ => .None
+    }
     v.col("rail", ui.Box { w: .Fixed { pt: RAIL_W }, h: .Fill, style: v.style(ui.Style { bg: .Some(look.rail), clip_children: true }) }) { mut v =>
         // The bar carries on over the strip, so the window buttons sit on one surface.
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, RAIL_W, BAR_H), fill: look.bar })
@@ -88,39 +203,93 @@ fn draw_rail(m: Model, mut v: ui.View<Msg>) {
         v.spacer("top", .Fill, .Fixed { pt: BAR_H })
         let count = m.projects.len()
         v.list("tiles", ui.Box { h: .Fill }, ui.ListAt { first: 0, end: count + 1, anchor: 0, top: TILE_GAP * 0.5 - m.rail_y, sticky: .None, count: count + 1 }) { mut v =>
-            for i in 0..count { draw_tile(m, i, mut v) }
-            draw_add(m, mut v)
+            for slot in 0..count {
+                match dragging {
+                    .Some(d) => match slot_project(d.from, d.to, slot) {
+                        .Some(i) => draw_tile(m, slot, i, false, mut v)
+                        .None => draw_drop_slot(m, slot, d.from, mut v)
+                    }
+                    .None => draw_tile(m, slot, slot, true, mut v)
+                }
+            }
+            draw_add(m, dragging is .None, mut v)
         }
     }
 }
 
 fn tile_row() -> ui.Box { ui.Box { h: .Fixed { pt: TILE + TILE_GAP }, align: .Center, justify: .Center } }
 
-fn draw_tile(m: Model, i: u64, mut v: ui.View<Msg>) {
+fn draw_tile(m: Model, slot: u64, i: u64, interactive: bool, mut v: ui.View<Msg>) {
     let p = m.projects[i]
     let on = i == m.active
     let color = tile_color(p.color)
     let quiet = ui.Color { a: 0.38, ..color }
     let st = v.style(ui.Style {
-        radius: 10.0, bg: .Some(if on { color } else { quiet }), hover_bg: .Some(if on { color } else { ui.Color { a: 0.7, ..color } })
+        radius: 10.0, bg: .Some(if on { color } else { quiet })
+        hover_bg: if interactive { .Some(if on { color } else { ui.Color { a: 0.7, ..color } }) } else { .None }
     })
     let text = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
-    v.row_ix(i, tile_row()) { mut v =>
+    v.row_ix(slot, tile_row()) { mut v =>
         // A bar on the edge marks the project you are in, as well as the stronger colour.
         if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0 + TILE_GAP * 0.5, 3.0, TILE - 14.0), fill: m.look.text, radius: 1.5 }) }
         v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
-            v.on_click(.ShowProject(i))
+            if interactive { v.on_click(.ShowProject(i)) }
             v.describe(if on { ui.SELECTED } else { 0 }, p.name)
-            v.text("initials", if p.initials.is_empty() { initials(p.name) } else { p.initials.clone() }, text)
+            v.text("initials", tile_label(p), text)
         }
     }
 }
 
-fn draw_add(m: Model, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { radius: 10.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(m.look.hover) })
+/// The vacant slot where the dragged project tile will land.
+fn draw_drop_slot(m: Model, slot: u64, from: u64, mut v: ui.View<Msg>) {
+    let p = m.projects[from]
+    let on = from == m.active
+    let color = tile_color(p.color)
+    let st = v.style(ui.Style {
+        radius: 10.0
+        bg: .Some(ui.Color { a: 0.14, ..color })
+        border_w: 1.5
+        border: .Some(ui.Color { a: 0.55, ..color })
+    })
+    v.row_ix(slot, tile_row()) { mut v =>
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0 + TILE_GAP * 0.5, 3.0, TILE - 14.0), fill: m.look.text, radius: 1.5 }) }
+        v.row("slot", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, style: st }) { mut v => v.decorative() }
+    }
+}
+
+/// The lifted project tile following the pointer while reordering.
+fn draw_drag_tile(m: Model, d: RailDrag, mut v: ui.View<Msg>) {
+    if !d.dragging || d.from >= m.projects.len() { return }
+    let p = m.projects[d.from]
+    let on = d.from == m.active
+    let color = tile_color(p.color)
+    let fill = if on { color } else { blend_over(color, 0.75, m.look.rail) }
+    let st = v.style(ui.Style {
+        overlay: true, blocks_input: false, radius: 10.0
+        bg: .Some(fill)
+        border_w: 1.0
+        border: .Some(if on { ui.Color { a: 0.35, ..rgb(0xFFFFFF) } } else { ui.Color { a: 0.55, ..color } })
+        shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if m.look.dark { 0.45 } else { 0.28 }
+        scale: 1.06
+    })
+    let text = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
+    let top = clamp(d.y - d.offset_y, BAR_H + 2.0, std.f32.max(BAR_H + 2.0, m.h - TILE - 2.0))
+    let pad = ui.Insets { left: (RAIL_W - TILE) * 0.5, top, right: 0.0, bottom: 0.0 }
+    v.col("drag_tile", ui.Box { h: .Fill, pad }) { mut v =>
+        v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
+            v.text("initials", tile_label(p), text)
+        }
+    }
+}
+
+fn draw_add(m: Model, interactive: bool, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        radius: 10.0, bg: .Some(ui.Color.clear())
+        hover_bg: if interactive { .Some(m.look.hover) } else { .None }
+    })
     v.row("add_row", tile_row()) { mut v =>
         v.row("add", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: st }) { mut v =>
-            v.on_click(.AddProject)
+            if interactive { v.on_click(.AddProject) }
             v.describe(0, "Add project")
             draw_symbol(m, mut v, "icon", SYM_PLUS_RAIL, 16.0)
         }

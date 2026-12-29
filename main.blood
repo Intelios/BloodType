@@ -7,6 +7,8 @@ bundle Sys = {
 }
 
 const FRAME_NS: u64 = 8_000_000
+/// Auto-scroll cadence while dragging a project tile against the top or bottom of an overflowing rail.
+const RAIL_SCROLL_NS: u64 = 16_000_000
 /// Longest sleep with nothing to do. Any event ends it early.
 const SLEEP_MS: u64 = 60_000
 const EVENTS: u64 = 64
@@ -15,7 +17,7 @@ const GRAB_SLOP: f32 = 4.0
 const IME_MAX: u64 = 1024
 
 @derive(Copy, Eq)
-enum Grab { None, Chrome, Term, Text, DivLeft, DivTerm }
+enum Grab { None, Chrome, Rail, Term, Text, DivLeft, DivTerm }
 
 struct App {
     m: Model
@@ -193,6 +195,8 @@ fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys }
 }
 
 fn App.add_project(mut app: App, mux: view Mux, now: u64) needs { Sys } {
+    let _ = app.m.cancel_rail_drag()
+    if app.grab == .Rail { app.grab = .None }
     let picked: Option<Vec<str>> = try {
         ui.desktop.open_files(ui.desktop.OpenFileOptions {
             title: .Some("Add project"), prompt: .Some("Add")
@@ -242,6 +246,8 @@ fn App.set_look(mut app: App, dark: bool) needs { Sys } {
 }
 
 fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
+    let _ = app.m.cancel_rail_drag()
+    if app.grab == .Rail { app.grab = .None }
     if i >= app.m.projects.len() { return }
     let n = app.busy_terms(.Some(i))
     if n > 0 && ask(Question { title: "Close ${app.m.projects[i].name}?", info: "${running(n)} Closing the project stops it.", first: "Close" }) != .First { return }
@@ -260,6 +266,10 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
         .ShowProject(i) => { app.show_project(mux, i, now); app.touched = true }
         .AddProject => { app.add_project(mux, now); app.touched = true }
         .CloseProject(i) => { app.close_project(mux, i, now); app.touched = true }
+        .MoveProject(from, to) => if app.m.move_project(from, to) {
+            app.m.dirty = true
+            app.touched = true
+        }
         .ShowTerm(t) => {
             if app.m.has_project() && t < app.m.projects[app.m.active].terms.len() {
                 if t != app.m.projects[app.m.active].term { app.compress_shown(now) }
@@ -363,16 +373,19 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
     let a = areas(app.m)
     app.x = ev.a.to_f32() / 16.0
     app.y = ev.b.to_f32() / 16.0
-    let hover = app.m.tile_at(app.x, app.y)
-    if hover != app.m.hover { app.m.hover = hover; app.m.dirty = true }
     let in_term = inside(a.term, app.x, app.y)
     let in_text = app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)
     if ev.kind == ui.engine.EV_DOWN {
+        let on_tile = app.m.tile_at(app.x, app.y)
         app.grab = if std.f32.abs(app.x - a.div_left) <= GRAB_SLOP { .DivLeft }
             else if std.f32.abs(app.x - a.div_term) <= GRAB_SLOP { .DivTerm }
+            else if on_tile is .Some(_) { .Rail }
             else if in_term { .Term }
             else if in_text { .Text }
             else { .Chrome }
+        if app.grab == .Rail {
+            if on_tile is .Some(i) { app.m.rail_press(i, app.x, app.y) }
+        }
         if app.grab == .Term && app.m.focus != .Term {
             app.m.focus = .Term
             app.m.dirty = true
@@ -387,6 +400,19 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
     match app.grab {
         .DivLeft => { app.m.left_w = clamp(app.x - RAIL_W, LEFT_MIN, app.m.w); app.touched = true; app.sync_terms(mux, now) }
         .DivTerm => { app.m.term_w = clamp(app.m.w - app.x, TERM_MIN, app.m.w); app.touched = true; app.sync_terms(mux, now) }
+        .Rail => {
+            if ev.kind == ui.engine.EV_MOVE {
+                if app.m.rail_move(app.x, app.y) { app.m.dirty = true }
+            } else if ev.kind == ui.engine.EV_UP {
+                let was_dragging = app.m.is_dragging_rail()
+                if app.m.rail_release(app.x, app.y) is .Some(msg) { app.handle(mux, msg, now) }
+                if was_dragging {
+                    app.m.dirty = true
+                    app.chrome_input(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, ..ev })
+                }
+                app.over_chrome = !in_term
+            }
+        }
         .Term => app.term_event(mux, shifted(ev, a.term), app.x - a.term.x, app.y - a.term.y, "", now)
         .Text => { app.text_pointer(ev, now); app.touched = true }
         .Chrome => app.chrome_input(ev)
@@ -398,6 +424,8 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         }
     }
     if ev.kind == ui.engine.EV_UP { app.grab = .None }
+    let hover: Option<u64> = if app.m.is_dragging_rail() { .None } else { app.m.tile_at(app.x, app.y) }
+    if hover != app.m.hover { app.m.hover = hover; app.m.dirty = true }
     app.sync_cursor()
 }
 
@@ -418,6 +446,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.m.w = w
             app.m.h = h
             app.m.scroll_rail(0.0)
+            app.m.rail_drag_resync()
             app.icons_dirty = true
             app.chrome_input(ev)
             app.sync_terms(mux, now)
@@ -428,6 +457,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         app.m.win_focused = k == ui.engine.EV_FOCUS
         app.m.dirty = true
         app.grab = .None
+        let _ = app.m.cancel_rail_drag()
         app.tracker = ui.terminal.InputTracker.new()
         if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.m.hover = .None; app.chrome_input(ev) }
         app.sync_terms(mux, now)
@@ -436,7 +466,13 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     if k == ui.engine.EV_MOVE || k == ui.engine.EV_DOWN || k == ui.engine.EV_UP { app.pointer(mux, ev, now); return }
     let a = areas(app.m)
     if k == ui.engine.EV_SCROLL {
-        if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
+        if app.grab == .Rail {
+            app.m.scroll_rail(-ev.b.to_f32() / 16.0)
+            app.m.rail_drag_resync()
+            if !app.m.is_dragging_rail() { app.m.hover = app.m.tile_at(app.x, app.y) }
+            app.m.dirty = true
+        }
+        else if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
         else if app.m.shown_doc() is .Some(i) && inside(text_area(app.m), app.x, app.y) {
             app.m.projects[app.m.active].docs[i].y -= ev.b.to_f32() / 16.0
             app.m.dirty = true
@@ -455,6 +491,14 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.icons_dirty = true
         }
         else { app.chrome_input(ev) }
+        return
+    }
+    if k == ui.engine.EV_KEY && app.grab == .Rail && ui.engine.mac_key(ev.a) == .Escape {
+        if app.m.cancel_rail_drag() { app.m.dirty = true }
+        app.grab = .None
+        app.m.hover = app.m.tile_at(app.x, app.y)
+        app.chrome_input(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (app.x * 16.0).to_i32(), b: (app.y * 16.0).to_i32(), t_ns: now })
+        app.sync_cursor()
         return
     }
     if k == ui.engine.EV_KEY && app.shortcut(mux, ev, now) { return }
@@ -491,6 +535,7 @@ fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
         _ => false
     }
     let want: ui.PointerCursor = if app.grab == .DivLeft || app.grab == .DivTerm || (app.grab == .None && near) { .ResizeEW }
+        else if app.grab == .Rail { .Default }
         else if link || check_hover { .Pointer }
         else if inside(a.term, app.x, app.y) || (app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)) { .Text }
         else { .Default }
@@ -593,6 +638,7 @@ fn App.wait_ms(app: App, now: u64) -> u64 {
     if app.m.dirty || app.scene.wants_frame_now() || app.sh.has_pending_submit() { return 0 }
     let wait = if app.scene.wants_frame() { 16 } else { SLEEP_MS }
     if app.touched { wait = until(.Some(app.saved_at + SAVE_NS), now, wait) }
+    if app.m.rail_drag_scroll_step() != 0.0 { wait = until(.Some(app.last_frame + RAIL_SCROLL_NS), now, wait) }
     let shown = app.m.shown_term()
     for p in 0..app.m.projects.len() {
         for t in 0..app.m.projects[p].terms.len() {
@@ -684,6 +730,12 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
                     if at > 0 && now >= at { app.compress_hidden(p, t, now, 16) }
                 }
             }
+        }
+        let rail_step = app.m.rail_drag_scroll_step()
+        if rail_step != 0.0 && now.saturating_sub(app.last_frame) >= RAIL_SCROLL_NS {
+            app.m.scroll_rail(rail_step)
+            app.m.rail_drag_resync()
+            app.m.dirty = true
         }
         app.present(now)
         if app.touched && now - app.saved_at >= SAVE_NS { app.save_session(now) }
