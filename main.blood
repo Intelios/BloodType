@@ -196,6 +196,7 @@ fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys }
 
 fn App.add_project(mut app: App, mux: view Mux, now: u64) needs { Sys } {
     let _ = app.m.cancel_rail_drag()
+    let _ = app.m.close_rail()
     if app.grab == .Rail { app.grab = .None }
     let picked: Option<Vec<str>> = try {
         ui.desktop.open_files(ui.desktop.OpenFileOptions {
@@ -247,6 +248,7 @@ fn App.set_look(mut app: App, dark: bool) needs { Sys } {
 
 fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys } {
     let _ = app.m.cancel_rail_drag()
+    let _ = app.m.close_rail()
     if app.grab == .Rail { app.grab = .None }
     if i >= app.m.projects.len() { return }
     let n = app.busy_terms(.Some(i))
@@ -373,13 +375,15 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
     let a = areas(app.m)
     app.x = ev.a.to_f32() / 16.0
     app.y = ev.b.to_f32() / 16.0
-    let in_term = inside(a.term, app.x, app.y)
-    let in_text = app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)
+    let in_rail = app.m.in_rail(app.x, app.y)
+    let in_term = !in_rail && inside(a.term, app.x, app.y)
+    let in_text = !in_rail && app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)
     if ev.kind == ui.engine.EV_DOWN {
         let on_tile = app.m.tile_at(app.x, app.y)
-        app.grab = if std.f32.abs(app.x - a.div_left) <= GRAB_SLOP { .DivLeft }
-            else if std.f32.abs(app.x - a.div_term) <= GRAB_SLOP { .DivTerm }
+        app.grab = if !in_rail && std.f32.abs(app.x - a.div_left) <= GRAB_SLOP { .DivLeft }
+            else if !in_rail && std.f32.abs(app.x - a.div_term) <= GRAB_SLOP { .DivTerm }
             else if on_tile is .Some(_) { .Rail }
+            else if in_rail { .Chrome }
             else if in_term { .Term }
             else if in_text { .Text }
             else { .Chrome }
@@ -424,8 +428,12 @@ fn App.pointer(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, now: u64) n
         }
     }
     if ev.kind == ui.engine.EV_UP { app.grab = .None }
-    let hover: Option<u64> = if app.m.is_dragging_rail() { .None } else { app.m.tile_at(app.x, app.y) }
-    if hover != app.m.hover { app.m.hover = hover; app.m.dirty = true }
+    let rail_changed = if app.grab == .None || app.grab == .Rail || (app.grab == .Chrome && app.m.rail_open) {
+        app.m.update_rail_hover(app.x, app.y)
+    } else {
+        app.m.close_rail()
+    }
+    if rail_changed { app.m.dirty = true }
     app.sync_cursor()
 }
 
@@ -439,6 +447,16 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     }
     if k == ui.engine.EV_QUIT { app.quit(); return }
     if k == EV_LOOK { app.set_look(Shim.is_dark() == 1); return }
+    if k == EV_LEAVE {
+        if app.grab == .None {
+            app.x = -1.0
+            app.y = -1.0
+            if app.m.close_rail() { app.m.dirty = true }
+            app.chrome_input(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: -16, b: -16, t_ns: now })
+            app.sync_cursor()
+        }
+        return
+    }
     if k == ui.engine.EV_RESIZE {
         let w = ev.a.to_f32() / 16.0
         let h = ev.b.to_f32() / 16.0
@@ -447,6 +465,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.m.h = h
             app.m.scroll_rail(0.0)
             app.m.rail_drag_resync()
+            if app.grab == .None && app.m.win_focused { let _ = app.m.update_rail_hover(app.x, app.y) }
             app.icons_dirty = true
             app.chrome_input(ev)
             app.sync_terms(mux, now)
@@ -459,7 +478,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         app.grab = .None
         let _ = app.m.cancel_rail_drag()
         app.tracker = ui.terminal.InputTracker.new()
-        if k == ui.engine.EV_BLUR { app.m.preedit = ""; app.m.hover = .None; app.chrome_input(ev) }
+        if k == ui.engine.EV_BLUR { app.m.preedit = ""; let _ = app.m.close_rail(); app.chrome_input(ev) }
         app.sync_terms(mux, now)
         return
     }
@@ -469,7 +488,12 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
         if app.grab == .Rail {
             app.m.scroll_rail(-ev.b.to_f32() / 16.0)
             app.m.rail_drag_resync()
-            if !app.m.is_dragging_rail() { app.m.hover = app.m.tile_at(app.x, app.y) }
+            let _ = app.m.update_rail_hover(app.x, app.y)
+            app.m.dirty = true
+        }
+        else if app.m.in_rail(app.x, app.y) {
+            app.m.scroll_rail(-ev.b.to_f32() / 16.0)
+            let _ = app.m.update_rail_hover(app.x, app.y)
             app.m.dirty = true
         }
         else if inside(a.term, app.x, app.y) { app.term_event(mux, ev, app.x - a.term.x, app.y - a.term.y, "", now) }
@@ -477,11 +501,6 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.m.projects[app.m.active].docs[i].y -= ev.b.to_f32() / 16.0
             app.m.dirty = true
             app.touched = true
-        }
-        else if app.x < RAIL_W {
-            app.m.scroll_rail(-ev.b.to_f32() / 16.0)
-            app.m.hover = app.m.tile_at(app.x, app.y)
-            app.m.dirty = true
         }
         else if inside(a.tree, app.x, app.y) && app.m.has_project() {
             let p = app.m.active
@@ -496,7 +515,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
     if k == ui.engine.EV_KEY && app.grab == .Rail && ui.engine.mac_key(ev.a) == .Escape {
         if app.m.cancel_rail_drag() { app.m.dirty = true }
         app.grab = .None
-        app.m.hover = app.m.tile_at(app.x, app.y)
+        if app.m.update_rail_hover(app.x, app.y) { app.m.dirty = true }
         app.chrome_input(ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (app.x * 16.0).to_i32(), b: (app.y * 16.0).to_i32(), t_ns: now })
         app.sync_cursor()
         return
@@ -521,21 +540,22 @@ fn App.ime_text(app: App, kind: u32, mut scratch: buf<u8>) -> str needs { ui.Win
 /// Pointer shape, and where macOS should put accent and input-method popups.
 fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
     let a = areas(app.m)
-    let near = std.f32.abs(app.x - a.div_left) <= GRAB_SLOP || std.f32.abs(app.x - a.div_term) <= GRAB_SLOP
+    let in_rail = app.m.in_rail(app.x, app.y)
+    let near = !in_rail && (std.f32.abs(app.x - a.div_left) <= GRAB_SLOP || std.f32.abs(app.x - a.div_term) <= GRAB_SLOP)
     let shown = app.m.shown_term()
     let link = match shown {
-        .Some(t) => inside(a.term, app.x, app.y) && app.m.projects[app.m.active].terms[t].pane.hover is .Some(_)
+        .Some(t) => !in_rail && inside(a.term, app.x, app.y) && app.m.projects[app.m.active].terms[t].pane.hover is .Some(_)
         .None => false
     }
     let check_hover = match app.m.shown_doc() {
-        .Some(i) if app.m.formatted => {
+        .Some(i) if app.m.formatted && !in_rail => {
             let r = text_area(app.m)
             inside(r, app.x, app.y) && app.m.projects[app.m.active].docs[i].hit_checkbox(app.m.metrics, app.x - r.x, app.y - r.y) is .Some(_)
         }
         _ => false
     }
     let want: ui.PointerCursor = if app.grab == .DivLeft || app.grab == .DivTerm || (app.grab == .None && near) { .ResizeEW }
-        else if app.grab == .Rail { .Default }
+        else if app.grab == .Rail || in_rail { .Default }
         else if link || check_hover { .Pointer }
         else if inside(a.term, app.x, app.y) || (app.m.shown_doc() is .Some(_) && inside(text_area(app.m), app.x, app.y)) { .Text }
         else { .Default }
@@ -673,7 +693,7 @@ fn App.run(mut app: App, mux: view Mux) needs { Sys } {
     let evs = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.buf.filled<u8>(IME_MAX, 0)
     let tick_acts: Vec<ui.terminal.PaneAction> = []
-    Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64())
+    Shim.start(app.sh.host_handle(), EV_LOOK.to_u64(), EV_FILES.to_u64(), EV_LEAVE.to_u64())
     if (Shim.is_dark() == 1) != app.m.look.dark { app.set_look(!app.m.look.dark) }
     app.enter_project()
     app.m.reveal_tile()

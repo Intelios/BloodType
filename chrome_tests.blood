@@ -150,3 +150,39 @@ test "rail drag invalidates rail_stamp, renders in dark and light, and stays cli
     assert m.pending.len() == 1
     assert m.pending[0] == .ShowProject(2)
 }
+
+test "expanded rail overlay renders in dark and light, handles name clicks, and blocks hidden tree clicks" {
+    let m = test_model(["/BloodType", "/build-tools", "/my-app", "/my-api"])
+    for i in 0..20 { m.projects[0].tree.push(Node { path: "/BloodType/f${i}.blood", name: "f${i}.blood", depth: 0, is_dir: false }) }
+    m.rail_open = true
+    m.hover = .Some(2)
+    let w = stage(m)
+
+    // Clicking a revealed project name dispatches ShowProject, not the tree row behind it.
+    let name_x = RAIL_W + 90.0
+    click(mut w, mut m, name_x, tile_y(m, 2) + TILE * 0.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .ShowProject(2)
+
+    // Clicking the expanded Add project label dispatches AddProject.
+    m.pending.clear()
+    click(mut w, mut m, name_x, tile_y(m, 4) + TILE * 0.5)
+    assert m.pending.len() == 1
+    assert m.pending[0] == .AddProject
+
+    // Clicking empty space inside the open rail below Add project does NOT click through to the tree.
+    m.pending.clear()
+    click(mut w, mut m, name_x, tile_y(m, 6) + TILE * 0.5)
+    assert m.pending.is_empty()
+
+    // Light mode and dragging while expanded both render cleanly.
+    m.look = Look.light()
+    m.rail_press(1, name_x, tile_y(m, 1) + TILE * 0.5)
+    assert m.rail_move(name_x, tile_y(m, 3) + TILE * 0.5)
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+    let _ = m.cancel_rail_drag()
+    m.look = Look.dark()
+    w.invalidate()
+    let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
+}

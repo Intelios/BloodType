@@ -2,6 +2,7 @@
 namespace bloodtype
 
 const RAIL_W: f32 = 54.0
+const RAIL_OPEN_W: f32 = 232.0
 const TILE: f32 = 36.0
 const TILE_GAP: f32 = 8.0
 const RAIL_DRAG_THRESHOLD: f32 = 4.0
@@ -70,11 +71,58 @@ fn initials(name: str) -> str {
 /// Top of tile `i`. One past the last project is the add button.
 fn tile_y(m: Model, i: u64) -> f32 { BAR_H + TILE_GAP + i.to_f32() * (TILE + TILE_GAP) - m.rail_y }
 
-/// The project tile under a point.
+/// Top of row `i` in the project strip (the full `TILE + TILE_GAP` slot).
+fn rail_row_y(m: Model, i: u64) -> f32 { BAR_H + TILE_GAP * 0.5 + i.to_f32() * (TILE + TILE_GAP) - m.rail_y }
+
+/// Current interactive width of the project strip (collapsed rail or expanded overlay).
+fn Model.rail_width(m: Model) -> f32 { if m.rail_open { std.f32.min(RAIL_OPEN_W, m.w) } else { RAIL_W } }
+
+/// Whether `(x, y)` lies inside the project strip below the top bar.
+fn Model.in_rail(m: Model, x: f32, y: f32) -> bool { x >= 0.0 && x < m.rail_width() && y >= BAR_H && y < m.h }
+
+/// The project row under a point.
 fn Model.tile_at(m: Model, x: f32, y: f32) -> Option<u64> {
-    if x < 0.0 || x >= RAIL_W || y < BAR_H { return .None }
-    for i in 0..m.projects.len() { if y >= tile_y(m, i) && y < tile_y(m, i) + TILE { return .Some(i) } }
+    if !m.in_rail(x, y) { return .None }
+    let pitch = TILE + TILE_GAP
+    for i in 0..m.projects.len() {
+        let top = rail_row_y(m, i)
+        if y >= top && y < top + pitch { return .Some(i) }
+    }
     .None
+}
+
+/// Whether `(x, y)` lies over the add-project row.
+fn Model.rail_add_at(m: Model, x: f32, y: f32) -> bool {
+    if !m.in_rail(x, y) { return false }
+    let top = rail_row_y(m, m.projects.len())
+    y >= top && y < top + TILE + TILE_GAP
+}
+
+/// Closes the expanded rail overlay and clears hover state. Returns true if anything changed.
+fn Model.close_rail(mut m: Model) -> bool {
+    let changed = m.rail_open || (m.hover is .Some(_)) || m.rail_hover_add
+    m.rail_open = false
+    m.hover = .None
+    m.rail_hover_add = false
+    changed
+}
+
+/// Updates whether the seamless rail overlay is open and which row is hovered. Returns true when display state changed.
+fn Model.update_rail_hover(mut m: Model, x: f32, y: f32) -> bool {
+    if m.is_dragging_rail() {
+        let changed = (m.hover is .Some(_)) || m.rail_hover_add
+        m.hover = .None
+        m.rail_hover_add = false
+        return changed
+    }
+    let was_open = m.rail_open
+    let was_hover = m.hover
+    let was_add = m.rail_hover_add
+    let open = m.in_rail(x, y)
+    m.rail_open = open
+    m.hover = if open { m.tile_at(x, y) } else { .None }
+    m.rail_hover_add = open && (m.hover is .None) && m.rail_add_at(x, y)
+    m.rail_open != was_open || m.hover != was_hover || m.rail_hover_add != was_add
 }
 
 fn Model.rail_max_scroll(m: Model) -> f32 {
@@ -144,6 +192,7 @@ fn Model.rail_move(mut m: Model, x: f32, y: f32) -> bool {
         if dx * dx + dy * dy >= RAIL_DRAG_THRESHOLD * RAIL_DRAG_THRESHOLD {
             d.dragging = true
             m.hover = .None
+            m.rail_hover_add = false
         }
     }
     if d.dragging {
@@ -257,13 +306,40 @@ fn draw_drop_slot(m: Model, slot: u64, from: u64, mut v: ui.View<Msg>) {
     }
 }
 
-/// The lifted project tile following the pointer while reordering.
+/// The lifted project tile (or full expanded row) following the pointer while reordering.
 fn draw_drag_tile(m: Model, d: RailDrag, mut v: ui.View<Msg>) {
     if !d.dragging || d.from >= m.projects.len() { return }
     let p = m.projects[d.from]
     let on = d.from == m.active
     let color = tile_color(p.color)
     let fill = if on { color } else { blend_over(color, 0.75, m.look.rail) }
+    let text = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
+    if m.rail_open {
+        let w = std.f32.min(RAIL_OPEN_W, m.w)
+        let card_st = v.style(ui.Style {
+            overlay: true, blocks_input: false, radius: 10.0, clip_children: true
+            bg: .Some(m.look.selected)
+            border_w: 1.0, border: .Some(m.look.border)
+            shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if m.look.dark { 0.45 } else { 0.28 }
+            scale: 1.02
+        })
+        let tile_st = v.style(ui.Style { radius: 10.0, bg: .Some(fill) })
+        let name_st = text_style(mut v, m.look.text, UI_PT, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        let hint_st = text_style(mut v, m.look.muted, UI_PT - 2.0, ui.FACE_REGULAR)
+        let top = clamp(d.y - d.offset_y - TILE_GAP * 0.5, BAR_H, std.f32.max(BAR_H, m.h - TILE - TILE_GAP))
+        let pad = ui.Insets { left: 4.0, top, right: 0.0, bottom: 0.0 }
+        let row_pad = ui.Insets { left: (RAIL_W - TILE) * 0.5 - 4.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        v.col("drag_tile", ui.Box { h: .Fill, pad }) { mut v =>
+            v.row("card", ui.Box { w: .Fixed { pt: std.f32.max(TILE + 10.0, w - 9.0) }, h: .Fixed { pt: TILE + TILE_GAP }, align: .Center, gap: 10.0, pad: row_pad, style: card_st }) { mut v =>
+                v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+                    v.text("initials", tile_label(p), text)
+                }
+                v.text_box("name", p.name, .Fill, .Hug, name_st)
+                if d.to < 9 { v.text("key", "⌘${d.to + 1}", hint_st) }
+            }
+        }
+        return
+    }
     let st = v.style(ui.Style {
         overlay: true, blocks_input: false, radius: 10.0
         bg: .Some(fill)
@@ -272,7 +348,6 @@ fn draw_drag_tile(m: Model, d: RailDrag, mut v: ui.View<Msg>) {
         shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: if m.look.dark { 0.45 } else { 0.28 }
         scale: 1.06
     })
-    let text = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
     let top = clamp(d.y - d.offset_y, BAR_H + 2.0, std.f32.max(BAR_H + 2.0, m.h - TILE - 2.0))
     let pad = ui.Insets { left: (RAIL_W - TILE) * 0.5, top, right: 0.0, bottom: 0.0 }
     v.col("drag_tile", ui.Box { h: .Fill, pad }) { mut v =>
@@ -296,17 +371,117 @@ fn draw_add(m: Model, interactive: bool, mut v: ui.View<Msg>) {
     }
 }
 
-/// The full name of the project under the pointer, beside its tile.
-fn draw_tile_name(m: Model, i: u64, mut v: ui.View<Msg>) {
-    let card = v.style(ui.Style { overlay: true, blocks_input: false, radius: 7.0, bg: .Some(m.look.selected), border_w: 1.0, border: .Some(m.look.border) })
-    let name = text_style(mut v, m.look.text, UI_PT, ui.FACE_MEDIUM)
-    let hint = text_style(mut v, m.look.muted, UI_PT - 2.0, ui.FACE_REGULAR)
-    let pad = ui.Insets { left: RAIL_W + 4.0, top: std.f32.max(0.0, tile_y(m, i) + (TILE - 28.0) * 0.5), right: 0.0, bottom: 0.0 }
-    v.col("tile_name", ui.Box { h: .Fill, pad }) { mut v =>
-        v.row("card", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: card }) { mut v =>
-            v.text("name", m.projects[i].name, name)
-            if i < 9 { v.text("key", "⌘${i + 1}", hint) }
+fn open_row_box(style: ui.StyleId) -> ui.Box {
+    ui.Box {
+        h: .Fixed { pt: TILE + TILE_GAP }, align: .Center, gap: 10.0
+        pad: ui.Insets { left: (RAIL_W - TILE) * 0.5, top: 0.0, right: 12.0, bottom: 0.0 }
+        style
+    }
+}
+
+/// Seamless overlay widening the project strip on hover so every visible project shows its full name.
+fn draw_rail_overlay(m: Model, mut v: ui.View<Msg>) {
+    let look = m.look
+    let w = std.f32.min(RAIL_OPEN_W, m.w)
+    let dragging: Option<RailDrag> = match m.rail_drag {
+        .Some(d) if d.dragging && d.from < m.projects.len() && d.to < m.projects.len() => .Some(d)
+        _ => .None
+    }
+    let clip = v.style(ui.Style { clip_children: true })
+    let panel = v.style(ui.Style {
+        overlay: true, blocks_input: true, clip_children: true
+        bg: .Some(look.rail)
+        shadow_blur: 14.0, shadow_dy: 0.0
+        shadow_alpha: if look.dark { 0.45 } else { 0.18 }
+    })
+    let count = m.projects.len()
+    v.col("rail_overlay_wrap", ui.Box { h: .Fill }) { mut v =>
+        v.spacer("bar_skip", .Fill, .Fixed { pt: BAR_H })
+        v.col("rail_overlay_clip", ui.Box { h: .Fill, style: clip }) { mut v =>
+            v.col("rail_overlay", ui.Box { w: .Fixed { pt: w }, h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 1.0, bottom: 0.0 }, style: panel }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - 1.0, 0.0, 1.0, std.f32.max(0.0, m.h - BAR_H)), fill: look.border })
+                v.list("tiles", ui.Box { h: .Fill }, ui.ListAt { first: 0, end: count + 1, anchor: 0, top: TILE_GAP * 0.5 - m.rail_y, sticky: .None, count: count + 1 }) { mut v =>
+                    for slot in 0..count {
+                        match dragging {
+                            .Some(d) => match slot_project(d.from, d.to, slot) {
+                                .Some(i) => draw_open_tile(m, slot, i, false, mut v)
+                                .None => draw_open_drop_slot(m, slot, d.from, mut v)
+                            }
+                            .None => draw_open_tile(m, slot, slot, true, mut v)
+                        }
+                    }
+                    draw_open_add(m, dragging is .None, mut v)
+                }
+            }
         }
+    }
+}
+
+priv fn rail_hover_bg(look: Look) -> ui.Color {
+    if look.dark { look.hover } else { blend_over(look.selected, 0.55, look.rail) }
+}
+
+fn draw_open_tile(m: Model, slot: u64, i: u64, interactive: bool, mut v: ui.View<Msg>) {
+    let p = m.projects[i]
+    let on = i == m.active
+    let hovered = interactive && m.hover == .Some(i)
+    let color = tile_color(p.color)
+    let fill = if on { color } else if hovered { ui.Color { a: 0.7, ..color } } else { ui.Color { a: 0.38, ..color } }
+    let hov = rail_hover_bg(m.look)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if hovered { hov } else { ui.Color.clear() })
+        hover_bg: if interactive { .Some(hov) } else { .None }
+        clip_children: true
+    })
+    let tile_st = v.style(ui.Style { radius: 10.0, bg: .Some(fill) })
+    let ini_st = v.style(ui.Style { color: .Some(if on { rgb(0xFFFFFF) } else { m.look.text }), font: ui.Font.aligned(UI_PT, ui.FACE_MEDIUM, .Center), text_trim: .Cap })
+    let name_st = text_style(mut v, if on || hovered { m.look.text } else { m.look.muted }, UI_PT, if on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let hint_st = text_style(mut v, m.look.muted, UI_PT - 2.0, ui.FACE_REGULAR)
+    v.row_ix(slot, open_row_box(row_st)) { mut v =>
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0 + TILE_GAP * 0.5, 3.0, TILE - 14.0), fill: m.look.text, radius: 1.5 }) }
+        if interactive { v.on_click(.ShowProject(i)) }
+        v.describe(if on { ui.SELECTED } else { 0 }, p.name)
+        v.row("tile", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center, style: tile_st }) { mut v =>
+            v.text("initials", tile_label(p), ini_st)
+        }
+        v.text_box("name", p.name, .Fill, .Hug, name_st)
+        if slot < 9 { v.text("key", "⌘${slot + 1}", hint_st) }
+    }
+}
+
+fn draw_open_drop_slot(m: Model, slot: u64, from: u64, mut v: ui.View<Msg>) {
+    let p = m.projects[from]
+    let on = from == m.active
+    let color = tile_color(p.color)
+    let box_st = v.style(ui.Style {
+        radius: 10.0
+        bg: .Some(ui.Color { a: 0.14, ..color })
+        border_w: 1.5
+        border: .Some(ui.Color { a: 0.55, ..color })
+    })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.row_ix(slot, ui.Box { h: .Fixed { pt: TILE + TILE_GAP }, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 5.0, bottom: 0.0 }, style: row_st }) { mut v =>
+        if on { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0 + TILE_GAP * 0.5, 3.0, TILE - 14.0), fill: m.look.text, radius: 1.5 }) }
+        v.row("slot", ui.Box { w: .Fill, h: .Fixed { pt: TILE }, style: box_st }) { mut v => v.decorative() }
+    }
+}
+
+fn draw_open_add(m: Model, interactive: bool, mut v: ui.View<Msg>) {
+    let hovered = interactive && m.rail_hover_add
+    let hov = rail_hover_bg(m.look)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if hovered { hov } else { ui.Color.clear() })
+        hover_bg: if interactive { .Some(hov) } else { .None }
+        clip_children: true
+    })
+    let label_st = text_style(mut v, if hovered { m.look.text } else { m.look.muted }, UI_PT, ui.FACE_MEDIUM)
+    v.row("add_row", open_row_box(row_st)) { mut v =>
+        if interactive { v.on_click(.AddProject) }
+        v.describe(0, "Add project")
+        v.row("add_icon", ui.Box { w: .Fixed { pt: TILE }, h: .Fixed { pt: TILE }, align: .Center, justify: .Center }) { mut v =>
+            draw_symbol(m, mut v, "icon", SYM_PLUS_RAIL, 16.0)
+        }
+        v.text_box("label", "Add project", .Fill, .Hug, label_st)
     }
 }
 

@@ -4,11 +4,12 @@ namespace bloodtype
 /// Window events our own code posts, next to `EV_WAKE`.
 const EV_LOOK: u32 = 0x4003
 const EV_FILES: u32 = 0x4004
+const EV_LEAVE: u32 = 0x4005
 
 extern service Shim {
     fn prepare() -> i32 = "bt_shim_prepare";
     fn is_dark() -> i32 = "bt_shim_is_dark";
-    fn start(host: u64, look_kind: u64, files_kind: u64) = "bt_shim_start";
+    fn start(host: u64, look_kind: u64, files_kind: u64, leave_kind: u64) = "bt_shim_start";
     fn watch(path: std.ffi.CStr) = "bt_shim_watch";
     fn newest_child() -> i32 = "bt_shim_newest_child";
     fn busy(shell: i32) -> i32 = "bt_shim_busy";

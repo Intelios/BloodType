@@ -11,7 +11,7 @@
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
-static uint64_t g_host, g_look_kind, g_files_kind;
+static uint64_t g_host, g_look_kind, g_files_kind, g_leave_kind;
 static FSEventStreamRef g_stream;
 
 @interface BTLookWatcher : NSObject
@@ -20,6 +20,11 @@ static FSEventStreamRef g_stream;
 - (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)x {
     (void)k; (void)o; (void)c; (void)x;
     blood_ui_post_event(g_host, g_look_kind, 0, 0, 0);
+}
+- (void)mouseEntered:(NSEvent *)e { (void)e; }
+- (void)mouseExited:(NSEvent *)e {
+    (void)e;
+    if (g_leave_kind) blood_ui_post_event(g_host, g_leave_kind, 0, 0, 0);
 }
 @end
 
@@ -49,9 +54,9 @@ static void use_two_buffers(NSView *view) {
     for (NSView *sub in view.subviews) use_two_buffers(sub);
 }
 
-void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
+void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind, uint64_t leave_kind) {
     static BTLookWatcher *watcher;
-    g_host = host; g_look_kind = look_kind; g_files_kind = files_kind;
+    g_host = host; g_look_kind = look_kind; g_files_kind = files_kind; g_leave_kind = leave_kind;
     if (!watcher) {
         watcher = [BTLookWatcher new];
         [NSApp addObserver:watcher forKeyPath:@"effectiveAppearance" options:0 context:NULL];
@@ -59,6 +64,12 @@ void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind) {
         for (NSWindow *w in NSApp.windows) if (w.canBecomeMainWindow) {
             [w setFrameAutosaveName:@"main"];
             use_two_buffers(w.contentView);
+            NSTrackingArea *ta = [[NSTrackingArea alloc]
+                initWithRect:NSZeroRect
+                     options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                       owner:watcher
+                    userInfo:nil];
+            [w.contentView addTrackingArea:ta];
             break;
         }
     }

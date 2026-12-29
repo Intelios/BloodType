@@ -86,8 +86,10 @@ struct Model {
     h: f32
     left_w: f32 = LEFT_W
     term_w: f32 = TERM_W
-    /// How far the project strip is scrolled, the tile under the pointer, and any drag in progress.
+    /// How far the project strip is scrolled, whether the hover overlay is open, the hovered row, and any drag in progress.
     rail_y: f32 = 0.0
+    rail_open: bool = false
+    rail_hover_add: bool = false
     hover: Option<u64> = .None
     rail_drag: Option<RailDrag> = .None
     icons: Map<str, ui.ImageId> = Map.new()
