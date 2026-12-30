@@ -506,3 +506,25 @@ test "cached find stays accurate across edits and lazy layout fits on first show
     assert d.find_hits.len() == 2
     assert d.selection() == (11, 16)
 }
+
+test "unfitted deferred docs never hang or trap on layout queries" {
+    let cell = ui.terminal.CellMetrics.default_mono()
+    let d = Doc.of("/p/deferred.md", "# Heading line\nsecond line here\n\n- [ ] task\n", .None, 0)
+    assert d.layout.cols == 0
+    // Line 0 has >1 ASCII chars; wrap_line/place_line must never infinite-loop when cols == 0.
+    let starts: Vec<u64> = []
+    wrap_line(d.buf.text, 0, 14, 0, mut starts)
+    assert !starts.is_empty()
+    d.move_to(20, false)
+    let (ln, sub, col) = d.place_line(d.caret)
+    assert ln == 1 && sub >= 0 && col >= 0
+    assert d.layout.row_of(ln) == ln
+    assert d.layout.y_of_line(ln, cell.cell_h) >= 0.0
+    let _ = d.hit(cell, 40.0, 40.0)
+    assert d.hit_checkbox(cell, 40.0, 40.0) is .None
+    assert d.hit_link(cell, 40.0, 40.0) is .None
+    // Fit then verify normal layout works identically.
+    d.fit(cell, 600.0, 400.0, FitOpts { scale: TypeScale.from_metrics(cell), formatted: true, reveal: Reveal.lines(1, 1) })
+    assert d.layout.cols >= 8
+    assert d.layout.rows.len() == d.buf.lines.len()
+}

@@ -4,6 +4,7 @@ namespace bloodtype
 const DOUBLE_CLICK_NS: u64 = 400_000_000
 
 fn App.edit_event(mut app: App, ev: ui.engine.HostEvent, ime: str) needs { Sys } {
+    app.ensure_shown_fitted()
     let .Some(i) = app.m.shown_doc() else { return }
     let p = app.m.active
     let k = ev.kind
@@ -99,6 +100,7 @@ fn App.find_key(mut app: App, i: u64, key: ui.KeyIn, mods: ui.Mods) -> bool need
 
 /// Clicking and dragging in the text.
 fn App.text_pointer(mut app: App, ev: ui.engine.HostEvent, now: u64) needs { Sys } {
+    app.ensure_shown_fitted()
     let .Some(i) = app.m.shown_doc() else { return }
     let p = app.m.active
     let r = text_area(app.m)

@@ -176,7 +176,7 @@ fn Doc.place_line(d: Doc, at: u64) -> (u64, u64, u64) {
         return (line, k, cells(d.buf.text, starts[k], at, hang))
     }
     let segs: Vec<Seg> = []
-    let info = format_line(d.buf.text, from, end, d.layout.fence[line], d.format, .Concealed, cols, mut segs)
+    let info = format_line(d.buf.text, from, end, d.layout.fence_of(line), d.format, .Concealed, cols, mut segs)
     wrap_segs(d.buf.text, from, end, segs.view_of(), cols, info.hang, mut starts)
     let k = starts.len() - 1
     while k > 0 && starts[k] > at { k -= 1 }
@@ -201,7 +201,7 @@ fn Doc.at_cell(d: Doc, row: u64, col: f32) -> u64 {
     let starts: Vec<u64> = []
     if !d.layout.is_revealed(line) {
         let segs: Vec<Seg> = []
-        let info = format_line(d.buf.text, from, end, d.layout.fence[line], d.format, .Concealed, cols, mut segs)
+        let info = format_line(d.buf.text, from, end, d.layout.fence_of(line), d.format, .Concealed, cols, mut segs)
         wrap_segs(d.buf.text, from, end, segs.view_of(), cols, info.hang, mut starts)
         let k = std.num.min(row.saturating_sub(first), starts.len() - 1)
         let last = k + 1 == starts.len()
@@ -284,10 +284,10 @@ fn Doc.hit(d: Doc, cell: ui.terminal.CellMetrics, x: f32, y: f32) -> u64 {
         return d.at_cell(row, std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / cell.cell_w))
     }
     let y_doc = std.f32.max(0.0, y + d.y - EDIT_PAD_Y)
-    if y_doc >= d.layout.total_y(cell.cell_h) { return d.buf.text.len() }
+    if d.layout.rows.is_empty() || y_doc >= d.layout.total_y(cell.cell_h) { return d.buf.text.len() }
     let (line, line_top) = d.layout.line_at_y(y_doc, cell.cell_h)
     let tm = d.layout.scale.tier(d.layout.tier_of(line))
-    let sub = std.num.min(((y_doc - line_top) / tm.cell_h()).to_u64(), d.layout.rows[line].to_u64().saturating_sub(1))
+    let sub = std.num.min((std.f32.max(0.0, y_doc - line_top) / tm.cell_h()).to_u64(), d.layout.rows[line].to_u64().saturating_sub(1))
     let row = d.layout.row_of(line) + sub
     let col = std.f32.max(0.0, (x - d.text_x(cell.cell_w)) / tm.cell_w)
     d.at_cell(row, col)

@@ -217,9 +217,10 @@ priv fn draw_text_formatted(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.V
             let revealed = d.layout.is_revealed(line)
             let cols = d.layout.cols_for(lv)
             let tbl_hdr = !revealed && line + 1 < total_lines
-                && is_table_rule_line(s, d.buf.lines[line + 1], d.buf.line_end(line + 1), d.layout.fence[line + 1])
+                && is_table_rule_line(s, d.buf.lines[line + 1], d.buf.line_end(line + 1), d.layout.fence_of(line + 1))
             let lstyle: LineStyle = if revealed { .Raw } else if tbl_hdr { .TableHeader } else { .Concealed }
-            let info = format_line(s, from, end, d.layout.fence[line], d.format, lstyle, cols, mut segs)
+            let fence = d.layout.fence_of(line)
+            let info = format_line(s, from, end, fence, d.format, lstyle, cols, mut segs)
             let hang: u64 = 0
             if revealed {
                 wrap_line(s, from, end, cols, mut starts)
@@ -228,7 +229,7 @@ priv fn draw_text_formatted(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.V
                 wrap_segs(s, from, end, segs.view_of(), cols, info.hang, mut starts)
                 if starts.len() > 1 { hang = info.hang }
             }
-            if d.is_md() { list_guides(d.buf, line, d.layout.fence[line], mut guides) }
+            if d.is_md() { list_guides(d.buf, line, fence, mut guides) }
             let line_h = starts.len().to_f32() * ch
             if info.in_code_block { draw_code_slab(m, left, editor_w, y0, line_h, info.fence_cap, mut v) }
             if line == current && lo == hi {
@@ -374,6 +375,7 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
     let guides: Vec<u64> = []
     let top = std.f32.max(0.0, (d.y - EDIT_PAD_Y) / ch).to_u64()
     let (line, row) = d.layout.line_at(top)
+    let cols = d.layout.cols_for(0)
     let mono_font = ui.Font.sized(FONT_PT, ui.FACE_MONO)
     v.stack("text", ui.Box { h: .Fill, style: clip }) { mut v =>
         while line < d.buf.lines.len() {
@@ -381,10 +383,11 @@ fn draw_text(m: Model, d: Doc, editor_w: f32, h: f32, mut v: ui.View<Msg>) {
             if y0 > h { break }
             let from = d.buf.lines[line]
             let end = d.buf.line_end(line)
-            wrap_line(s, from, end, d.layout.cols, mut starts)
-            let hang = if starts.len() > 1 { line_hang(s, from, d.layout.cols) } else { 0 }
-            if d.is_md() { list_guides(d.buf, line, d.layout.fence[line], mut guides) }
-            if d.is_md() { style_line(s, from, end, d.layout.fence[line], mut spans) } else {
+            let fence = d.layout.fence_of(line)
+            wrap_line(s, from, end, cols, mut starts)
+            let hang = if starts.len() > 1 { line_hang(s, from, cols) } else { 0 }
+            if d.is_md() { list_guides(d.buf, line, fence, mut guides) }
+            if d.is_md() { style_line(s, from, end, fence, mut spans) } else {
                 spans.clear()
                 if end > from { spans.push(Span { from, to: end, ink: .Text }) }
             }
@@ -466,7 +469,7 @@ fn caret_rect(m: Model, d: Doc) -> ui.Rect {
     let (line, sub, col) = d.place_line(d.caret)
     if !d.layout.formatted {
         let row = d.layout.row_of(line) + sub
-        let right = d.layout.cols.to_f32() * m.metrics.cell_w
+        let right = d.layout.cols_for(0).to_f32() * m.metrics.cell_w
         return ui.Rect.new(d.text_x(m.metrics.cell_w) + std.f32.min(col.to_f32() * m.metrics.cell_w, right), EDIT_PAD_Y + row.to_f32() * m.metrics.cell_h - d.y, 2.0, m.metrics.cell_h)
     }
     let lv = d.layout.tier_of(line)

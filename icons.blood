@@ -114,8 +114,8 @@ fn Node.icon(n: Node) -> str {
 
 /// The lines of the tree on screen: first, and one past the last.
 fn tree_rows(p: Project, h: f32) -> (u64, u64) {
-    let first = (p.tree_y / TREE_ROW_H).to_u64()
-    (first, std.num.min(p.tree.len(), first + (h / TREE_ROW_H).to_u64() + 2))
+    let first = std.num.min(p.tree.len(), (std.f32.max(0.0, p.tree_y) / TREE_ROW_H).to_u64())
+    (first, std.num.min(p.tree.len(), first + (std.f32.max(0.0, h) / TREE_ROW_H).to_u64() + 2))
 }
 
 priv fn App.ensure_icon_buf(mut app: App, need: u64) {

@@ -63,13 +63,15 @@ void bt_shim_start(uint64_t host, uint64_t look_kind, uint64_t files_kind, uint6
         // macOS remembers where the window was and puts it back.
         for (NSWindow *w in NSApp.windows) if (w.canBecomeMainWindow) {
             [w setFrameAutosaveName:@"main"];
-            use_two_buffers(w.contentView);
-            NSTrackingArea *ta = [[NSTrackingArea alloc]
-                initWithRect:NSZeroRect
-                     options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
-                       owner:watcher
-                    userInfo:nil];
-            [w.contentView addTrackingArea:ta];
+            if (w.contentView) {
+                use_two_buffers(w.contentView);
+                NSTrackingArea *ta = [[NSTrackingArea alloc]
+                    initWithRect:NSZeroRect
+                         options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+                           owner:watcher
+                        userInfo:nil];
+                [w.contentView addTrackingArea:ta];
+            }
             break;
         }
     }
@@ -100,6 +102,16 @@ static void files_changed(ConstFSEventStreamRef s, void *x, size_t n, void *p, c
     if (relevant) blood_ui_post_event(g_host, g_files_kind, 0, 0, 0);
 }
 
+static dispatch_queue_t bt_fs_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("local.bloodtype.fsevents", attr);
+    });
+    return q;
+}
+
 // Watches one folder and everything below it, replacing the last one. Empty path: stop watching.
 void bt_shim_watch(const char *path) {
     if (g_stream) {
@@ -110,12 +122,14 @@ void bt_shim_watch(const char *path) {
     }
     if (!path || !path[0]) return;
     @autoreleasepool {
-        NSArray *paths = @[ @(path) ];
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        if (!nsPath) return;
+        NSArray *paths = @[ nsPath ];
         // One event per 0.3 s at most, however busy the folder is.
         g_stream = FSEventStreamCreate(NULL, files_changed, NULL, (__bridge CFArrayRef)paths,
                                        kFSEventStreamEventIdSinceNow, 0.3, kFSEventStreamCreateFlagNone);
         if (!g_stream) return;
-        FSEventStreamSetDispatchQueue(g_stream, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        FSEventStreamSetDispatchQueue(g_stream, bt_fs_queue());
         FSEventStreamStart(g_stream);
     }
 }
@@ -317,16 +331,19 @@ int32_t bt_shim_symbol(const char *name, uint8_t *out, uint64_t len, uint64_t si
 int32_t bt_shim_ask(const char *title, const char *info, const char *first, const char *second) {
     @autoreleasepool {
         NSAlert *a = [NSAlert new];
-        a.messageText = @(title);
-        a.informativeText = @(info);
-        [a addButtonWithTitle:@(first)];
-        if (second[0]) [a addButtonWithTitle:@(second)].hasDestructiveAction = YES;
+        a.messageText = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"";
+        a.informativeText = (info ? [NSString stringWithUTF8String:info] : nil) ?: @"";
+        [a addButtonWithTitle:((first ? [NSString stringWithUTF8String:first] : nil) ?: @"OK")];
+        if (second && second[0]) {
+            NSString *sec = [NSString stringWithUTF8String:second];
+            if (sec) [a addButtonWithTitle:sec].hasDestructiveAction = YES;
+        }
         [a addButtonWithTitle:@"Cancel"].keyEquivalent = @"\e";
         NSWindow *back = NSApp.keyWindow;
         NSModalResponse r = [a runModal];
         [back makeKeyWindow];
         if (r == NSAlertFirstButtonReturn) return 0;
-        if (second[0] && r == NSAlertSecondButtonReturn) return 1;
+        if (second && second[0] && r == NSAlertSecondButtonReturn) return 1;
         return 2;
     }
 }

@@ -94,6 +94,7 @@ fn shifted(ev: ui.engine.HostEvent, r: ui.Rect) -> ui.engine.HostEvent {
 }
 
 fn App.chrome_input(mut app: App, ev: ui.engine.HostEvent) {
+    app.ensure_shown_fitted()
     if ui.engine.HostEvent.input(ev, app.x, app.y) is .Some(input) {
         app.scene.input_with(mut app.m, input, draw, on)
     }
@@ -107,18 +108,28 @@ fn App.enter_project(mut app: App) needs { Sys } {
     app.files_changed()
 }
 
+priv fn App.clamp_tree_scroll(mut app: App) {
+    if !app.m.has_project() { return }
+    let p = app.m.active
+    let content = app.m.projects[p].tree.len().to_f32() * TREE_ROW_H + 12.0
+    app.m.projects[p].tree_y = clamp_scroll(app.m.projects[p].tree_y, content, areas(app.m).tree.h)
+}
+
 fn App.files_changed(mut app: App) needs { Sys } {
     if !app.m.has_project() { return }
     let p = app.m.active
-    if app.m.projects[p].refresh_tree(app.global_ignore) { app.m.dirty = true; app.icons_dirty = true }
+    if app.m.projects[p].refresh_tree(app.global_ignore) { app.clamp_tree_scroll(); app.m.dirty = true; app.icons_dirty = true }
     for i in 0..app.m.projects[p].docs.len() { if app.m.projects[p].docs[i].catch_up() { app.m.dirty = true } }
 }
 
 fn App.tree_row(mut app: App, i: u64) needs { Sys } {
     if !app.m.has_project() || i >= app.m.projects[app.m.active].tree.len() { return }
     app.m.projects[app.m.active].selected = app.m.projects[app.m.active].tree[i].path.clone()
-    if app.m.projects[app.m.active].tree[i].is_dir { app.m.projects[app.m.active].toggle_folder(i, app.global_ignore); app.icons_dirty = true }
-    else { app.open_file(app.m.projects[app.m.active].selected, true) }
+    if app.m.projects[app.m.active].tree[i].is_dir {
+        app.m.projects[app.m.active].toggle_folder(i, app.global_ignore)
+        app.clamp_tree_scroll()
+        app.icons_dirty = true
+    } else { app.open_file(app.m.projects[app.m.active].selected, true) }
     app.m.dirty = true
     app.touched = true
 }
@@ -126,6 +137,8 @@ fn App.tree_row(mut app: App, i: u64) needs { Sys } {
 fn App.open_file(mut app: App, path: str, preview: bool) needs { Sys } {
     app.report(app.m.projects[app.m.active].open_file(path, preview, 0))
     if app.m.shown_doc() is .Some(_) { app.m.focus = .Editor }
+    app.m.click_anchor_line = .None
+    app.ensure_shown_fitted()
     app.m.dirty = true
     app.icons_dirty = true
     app.touched = true
@@ -164,6 +177,7 @@ fn App.close_doc(mut app: App, p: u64, i: u64) -> bool needs { Sys } {
     }
     let _ = app.m.projects[p].docs.try_remove(i)
     app.m.projects[p].doc = after_close(app.m.projects[p].doc, i, app.m.projects[p].docs.len())
+    if p == app.m.active { app.m.click_anchor_line = .None; app.ensure_shown_fitted() }
     app.m.dirty = true
     true
 }
@@ -188,9 +202,11 @@ fn App.show_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys }
     if i >= app.m.projects.len() { return }
     if i != app.m.active { app.compress_shown(now) }
     app.m.active = i
+    app.m.click_anchor_line = .None
     app.m.reveal_tile()
     app.enter_project()
     app.sync_terms(mux, now)
+    app.ensure_shown_fitted()
     let _ = app.sh.set_title(app.m.projects[i].name)
 }
 
@@ -257,9 +273,11 @@ fn App.close_project(mut app: App, mux: view Mux, i: u64, now: u64) needs { Sys 
     while app.m.projects[i].terms.len() > 0 { app.drop_term(mux, i, 0) }
     let _ = app.m.projects.try_remove(i)
     app.m.active = after_close(app.m.active, i, app.m.projects.len())
+    app.m.click_anchor_line = .None
     app.m.reveal_tile()
     app.enter_project()
     app.sync_terms(mux, now)
+    app.ensure_shown_fitted()
 }
 
 fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
@@ -305,9 +323,11 @@ fn App.handle(mut app: App, mux: view Mux, msg: Msg, now: u64) needs { Sys } {
             // Clicking the tab that is already showing keeps it.
             if app.m.projects[p].doc == i { app.m.projects[p].docs[i].preview = false }
             app.m.projects[p].doc = i
+            app.m.click_anchor_line = .None
             app.m.focus = .Editor
             app.touched = true
             app.sync_terms(mux, now)
+            app.ensure_shown_fitted()
         }
         .CloseDoc(i) => if app.m.has_project() && i < app.m.projects[app.m.active].docs.len() {
             let _ = app.close_doc(app.m.active, i)
@@ -464,6 +484,7 @@ fn App.event(mut app: App, mux: view Mux, ev: ui.engine.HostEvent, ime: str, now
             app.m.w = w
             app.m.h = h
             app.m.scroll_rail(0.0)
+            app.clamp_tree_scroll()
             app.m.rail_drag_resync()
             if app.grab == .None && app.m.win_focused { let _ = app.m.update_rail_hover(app.x, app.y) }
             app.icons_dirty = true
@@ -539,6 +560,7 @@ fn App.ime_text(app: App, kind: u32, mut scratch: buf<u8>) -> str needs { ui.Win
 
 /// Pointer shape, and where macOS should put accent and input-method popups.
 fn App.sync_cursor(mut app: App) needs { ui.WindowHost } {
+    app.ensure_shown_fitted()
     let a = areas(app.m)
     let in_rail = app.m.in_rail(app.x, app.y)
     let near = !in_rail && (std.f32.abs(app.x - a.div_left) <= GRAB_SLOP || std.f32.abs(app.x - a.div_term) <= GRAB_SLOP)
@@ -600,18 +622,30 @@ fn reveal_range(m: Model, d: Doc) -> Reveal {
     Reveal.lines(cl, cl)
 }
 
+/// Fits the shown document's wrap/formatted layout and find cache to the current editor area.
+fn App.fit_shown(mut app: App) {
+    let .Some(i) = app.m.shown_doc() else { return }
+    let p = app.m.active
+    let r = text_area(app.m)
+    let reveal = reveal_range(app.m, app.m.projects[p].docs[i])
+    let anchor = app.m.click_anchor_line
+    app.m.click_anchor_line = .None
+    app.m.projects[p].docs[i].fit(app.m.metrics, r.w, r.h, FitOpts { scale: app.m.scale, formatted: app.m.formatted, reveal, anchor })
+    if app.m.find is .Some(q) && !q.is_empty() {
+        app.m.projects[p].docs[i].sync_find(q)
+    }
+}
+
+/// Ensures the shown document has been laid out before any read (IME caret, hit-testing, draw, or edit).
+fn App.ensure_shown_fitted(mut app: App) {
+    if app.m.shown_doc() is .Some(i) && app.m.projects[app.m.active].docs[i].layout.cols == 0 {
+        app.fit_shown()
+    }
+}
+
 /// Draws if anything on screen changed. Terminals that aren't shown are never drawn.
 fn App.present(mut app: App, now: u64) needs { Sys } {
-    if app.m.dirty && app.m.shown_doc() is .Some(i) {
-        let r = text_area(app.m)
-        let reveal = reveal_range(app.m, app.m.projects[app.m.active].docs[i])
-        let anchor = app.m.click_anchor_line
-        app.m.click_anchor_line = .None
-        app.m.projects[app.m.active].docs[i].fit(app.m.metrics, r.w, r.h, FitOpts { scale: app.m.scale, formatted: app.m.formatted, reveal, anchor })
-        if app.m.find is .Some(q) && !q.is_empty() {
-            app.m.projects[app.m.active].docs[i].sync_find(q)
-        }
-    }
+    if app.m.dirty { app.fit_shown() } else { app.ensure_shown_fitted() }
     let shown = app.m.shown_term()
     let p = app.m.active
     if shown is .Some(t) {

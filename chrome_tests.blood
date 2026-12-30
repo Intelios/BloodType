@@ -186,3 +186,196 @@ test "expanded rail overlay renders in dark and light, handles name clicks, and 
     w.invalidate()
     let _ = w.step_with(m, mut ui.FakeShell {}, ui.OutlineText {}, draw)
 }
+
+test "caret_rect and draw survive an unfitted restored doc when switching projects" {
+    let m = test_model(["/a", "/b", "/c"])
+    m.focus = .Editor
+    m.formatted = true
+    // Unfitted doc with caret on a later empty line (previously trapped in Layout.row_of).
+    let d1 = Doc.of("/b/notes.md", "alpha\n\n# Heading\nbody line", .None, 0)
+    d1.caret = 6
+    d1.anchor = 6
+    m.projects[1].docs.push(move d1)
+    // Unfitted doc with caret on a multi-char ASCII line (previously infinite-looped in wrap_line).
+    let d2 = Doc.of("/c/README.md", "# Project C Title\n- [ ] task item\n```blood\nlet x = 1\n```\n", .None, 0)
+    d2.caret = 10
+    d2.anchor = 10
+    m.projects[2].docs.push(move d2)
+
+    m.active = 1
+    let r1 = caret_rect(m, m.projects[1].docs[0])
+    assert r1.w > 0.0 && r1.h > 0.0
+    let _ = stage(m)
+
+    m.active = 2
+    let r2 = caret_rect(m, m.projects[2].docs[0])
+    assert r2.w > 0.0 && r2.h > 0.0
+    let _ = stage(m)
+
+    m.formatted = false
+    let r3 = caret_rect(m, m.projects[2].docs[0])
+    assert r3.w > 0.0 && r3.h > 0.0
+    let _ = stage(m)
+}
+
+test "tree_rows clamps when tree shrinks below current scroll offset" {
+    let p = Project.at("/a")
+    for i in 0..5 { p.tree.push(Node { path: "/a/${i}", name: "${i}", depth: 0, is_dir: false }) }
+    p.tree_y = 2000.0
+    let (first, last) = tree_rows(p, 400.0)
+    assert first <= last && last <= p.tree.len()
+}
+
+test "stress test expanded rail hover, drag reorder, project switching, tree shrink and scene input" {
+    let m = test_model(["/BloodType", "/alpha-app", "/beta-tool", "/gamma", "/delta-notes", "/epsilon", "/zeta", "/eta", "/theta"])
+    m.formatted = true
+    for p in 0..m.projects.len() {
+        for i in 0..40 {
+            m.projects[p].tree.push(Node { path: "${m.projects[p].path}/f${i}.md", name: "f${i}.md", depth: 0, is_dir: false })
+        }
+        // Restore docs with deferred layout (`cols == 0`), matching `SavedDoc.recall`.
+        let d = Doc.of("${m.projects[p].path}/README.md", "# Project ${p}\n- [ ] task\n**bold** `code`\nline four\n", .None, 0)
+        d.caret = 10
+        d.anchor = 10
+        m.projects[p].docs.push(move d)
+        let pane = ui.terminal.PaneState.with_scrollback(24, 80, .Dark, 500, .MacOs)
+        pane.set_metrics(m.metrics, FONT_PT)
+        pane.set_custom_theme(term_theme(true), .Dark)
+        m.projects[p].terms.push(Term { id: p + 1, pane: move pane, title: "zsh", shell: 0 })
+    }
+    let w = ui.Scene.open<Msg>(256, m.w, m.h)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = w.step_outline_with(m, mut sh, text, draw)
+    let r = std.rand.seeded(4242)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    for step in 0..600 {
+        let dirty = false
+        let act = r.below(14)
+        if act == 0 {
+            // Hover inside collapsed or expanded rail.
+            let x = if m.rail_open { r.below(240).to_f32() } else { r.below(60).to_f32() }
+            let y = BAR_H + r.below(450).to_f32()
+            w.input_with(mut m, .Move { x, y }, draw, on)
+            if m.update_rail_hover(x, y) { dirty = true }
+        } else if act == 1 {
+            // Leave rail / window (like EV_LEAVE).
+            if m.close_rail() { dirty = true }
+            w.input_with(mut m, .Move { x: -1.0, y: -1.0 }, draw, on)
+        } else if act == 2 && m.projects.len() > 1 {
+            // Start or advance rail drag.
+            let from = r.below(m.projects.len())
+            let to_y = BAR_H + r.below(420).to_f32()
+            let x = if m.rail_open { RAIL_W + 60.0 } else { RAIL_W * 0.5 }
+            m.rail_press(from, x, tile_y(m, from) + TILE * 0.5)
+            if m.rail_move(x, to_y) { dirty = true }
+            if m.update_rail_hover(x, to_y) { dirty = true }
+        } else if act == 3 {
+            // Finish drag or click.
+            let x = if m.rail_open { RAIL_W + 60.0 } else { RAIL_W * 0.5 }
+            let y = BAR_H + r.below(420).to_f32()
+            let was = m.is_dragging_rail()
+            if m.rail_release(x, y) is .Some(msg) {
+                dirty = true
+                match msg {
+                    .MoveProject(f, t) => { let _ = m.move_project(f, t) }
+                    .ShowProject(i) => if i < m.projects.len() {
+                        m.active = i
+                        m.reveal_tile()
+                        if m.shown_doc() is .Some(di) {
+                            let cr = caret_rect(m, m.projects[m.active].docs[di])
+                            assert cr.w > 0.0 && cr.h > 0.0
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if was { dirty = true; w.input_with(mut m, .Move { x, y }, draw, on) }
+            if m.update_rail_hover(x, y) { dirty = true }
+        } else if act == 4 {
+            // Switch active project, compress old terminal, resize/focus new terminal.
+            if !m.projects.is_empty() {
+                let prev = m.active
+                if !m.projects[prev].terms.is_empty() {
+                    let _ = m.projects[prev].terms[0].pane.compress_now(64)
+                }
+                m.active = r.below(m.projects.len())
+                m.reveal_tile()
+                let a = areas(m)
+                for pp in 0..m.projects.len() {
+                    for tt in 0..m.projects[pp].terms.len() {
+                        let shown = pp == m.active && tt == m.projects[pp].term && m.term_open
+                        acts.clear()
+                        if shown { m.projects[pp].terms[tt].pane.handle_input(.Resize { width_pt: a.term.w, height_pt: a.term.h }, step * 1_000_000, mut acts) }
+                        m.projects[pp].terms[tt].pane.handle_input(.Focus(shown), step * 1_000_000, mut acts)
+                    }
+                }
+                dirty = true
+            }
+            if r.below(3) == 0 { m.formatted = !m.formatted; dirty = true }
+            if r.below(4) == 0 { m.look = Look.of(!m.look.dark); dirty = true }
+        } else if act == 5 {
+            // Resize window (including narrow heights where rail overflows).
+            m.w = 640.0 + r.below(1000).to_f32()
+            m.h = 260.0 + r.below(800).to_f32()
+            m.scroll_rail(0.0)
+            m.rail_drag_resync()
+            w.input_with(mut m, .Resize { width: m.w, height: m.h }, draw, on)
+            dirty = true
+        } else if act == 6 {
+            // Scroll rail.
+            m.scroll_rail(r.below(200).to_f32() - 100.0)
+            m.rail_drag_resync()
+            dirty = true
+        } else if act == 7 {
+            // Shrink tree while scrolled down past the end!
+            if m.has_project() {
+                m.projects[m.active].tree_y = 2000.0
+                m.projects[m.active].tree.truncate(2)
+                m.projects[m.active].tree_rev += 1
+                dirty = true
+            }
+        } else if act == 8 {
+            // Click somewhere in chrome.
+            let x = r.below(m.w.to_u64()).to_f32()
+            let y = r.below(m.h.to_u64()).to_f32()
+            click(mut w, mut m, x, y)
+            m.pending.clear()
+        } else if act == 9 {
+            // Toggle panels.
+            if r.below(2) == 0 { m.left_open = !m.left_open } else { m.term_open = !m.term_open }
+            dirty = true
+        } else if act == 10 {
+            if m.cancel_rail_drag() { dirty = true }
+        } else if act == 11 && m.projects.len() > 2 {
+            // Close a project (like App.close_project) while rail was open/dragging.
+            let _ = m.cancel_rail_drag()
+            let _ = m.close_rail()
+            let gone = r.below(m.projects.len())
+            let _ = m.projects.try_remove(gone)
+            m.active = after_close(m.active, gone, m.projects.len())
+            m.reveal_tile()
+            dirty = true
+        } else if act == 12 {
+            // Add a project back with an unfitted doc.
+            m.add_project("/added-${step}")
+            let idx = m.projects.len() - 1
+            m.projects[idx].docs.push(Doc.of("/added-${step}/a.md", "# Added\nhello", .None, 0))
+            dirty = true
+        } else {
+            // Fit shown doc for current mode & size.
+            if m.shown_doc() is .Some(i) {
+                let area = text_area(m)
+                let rev = reveal_range(m, m.projects[m.active].docs[i])
+                m.projects[m.active].docs[i].fit(m.metrics, area.w, area.h, FitOpts { scale: m.scale, formatted: m.formatted, reveal: rev })
+            }
+            dirty = true
+        }
+        if dirty { w.invalidate() }
+        if dirty || w.wants_frame_now() {
+            let _ = w.step_outline_with(m, mut sh, text, draw)
+        }
+    }
+    assert m.has_project()
+    assert m.projects.len() >= 2
+}

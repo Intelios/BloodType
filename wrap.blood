@@ -75,17 +75,18 @@ fn line_hang(s: str, from: u64, cols: u64) -> u64 {
 /// the first start at the line's indentation, so they line up under the text and not the edge.
 @overflow(wrap)
 fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
+    let lim = std.num.max(cols, 1)
     out.clear()
     out.push(from)
     let bytes: [u8] = s
-    let ind = indent_bytes(bytes, s, from, to, cols)
+    let ind = indent_bytes(bytes, s, from, to, lim)
     // A character never takes more cells than bytes, except a tab.
-    let first = std.num.max(cols.saturating_sub(ind.lead), 1)
+    let first = std.num.max(lim.saturating_sub(ind.lead), 1)
     if to - ind.body <= first && std.bytes.find_byte(bytes, ind.body, to, '\t') >= to { return }
     if std.bytes.find_stop_nibble(bytes, ind.body, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
         // Pure printable ASCII: every byte is 1 cell, so jump directly to `row + width`.
         let row = ind.body
-        let rest = cols - ind.hang
+        let rest = lim - ind.hang
         let width = first
         while to - row > width {
             let cut = row + width
@@ -111,7 +112,7 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
         let b = bytes[at]
         if b >= 32 && b < 127 && (at + 1 == to || bytes[at + 1] < 128) {
             let space = b == ' '
-            if !space && col + 1 > cols && at > row {
+            if !space && col + 1 > lim && at > row {
                 row = if brk > row { brk } else { at }
                 out.push(row)
                 col = cells(s, row, at, ind.hang)
@@ -124,7 +125,7 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
         }
         let c = cell_at_bytes(bytes, s, at, to, col)
         let space = b == ' ' || b == '\t'
-        if !space && col + c.width > cols && at > row {
+        if !space && col + c.width > lim && at > row {
             row = if brk > row { brk } else { at }
             out.push(row)
             col = cells(s, row, at, ind.hang)
@@ -139,14 +140,15 @@ fn wrap_line(s: str, from: u64, to: u64, cols: u64, mut out: Vec<u64>) {
 /// Counts how many wrapped rows `from..to` takes without allocating or writing offsets.
 @overflow(wrap)
 priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
+    let lim = std.num.max(cols, 1)
     let bytes: [u8] = s
-    let ind = indent_bytes(bytes, s, from, to, cols)
-    let first = std.num.max(cols.saturating_sub(ind.lead), 1)
+    let ind = indent_bytes(bytes, s, from, to, lim)
+    let first = std.num.max(lim.saturating_sub(ind.lead), 1)
     if to - ind.body <= first && std.bytes.find_byte(bytes, ind.body, to, '\t') >= to { return 1 }
     if std.bytes.find_stop_nibble(bytes, ind.body, to, ASCII_CTRL_OR_NON_LO, ASCII_CTRL_OR_NON_HI) == to {
         let count: u32 = 1
         let row = ind.body
-        let rest = cols - ind.hang
+        let rest = lim - ind.hang
         let width = first
         while to - row > width {
             let cut = row + width
@@ -173,7 +175,7 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
         let b = bytes[at]
         if b >= 32 && b < 127 && (at + 1 == to || bytes[at + 1] < 128) {
             let space = b == ' '
-            if !space && col + 1 > cols && at > row {
+            if !space && col + 1 > lim && at > row {
                 row = if brk > row { brk } else { at }
                 count += 1
                 col = cells(s, row, at, ind.hang)
@@ -186,7 +188,7 @@ priv fn count_wrapped_rows(s: str, from: u64, to: u64, cols: u64) -> u32 {
         }
         let c = cell_at_bytes(bytes, s, at, to, col)
         let space = b == ' ' || b == '\t'
-        if !space && col + c.width > cols && at > row {
+        if !space && col + c.width > lim && at > row {
             row = if brk > row { brk } else { at }
             count += 1
             col = cells(s, row, at, ind.hang)
@@ -261,6 +263,7 @@ fn byte_at_visual_col(s: str, segs: [Seg], row_start: u64, row_end: u64, last: b
 /// and `.Glyph` (fixed cell width) segments. Wrapped rows align at `hang`.
 @overflow(wrap)
 fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut out: Vec<u64>) {
+    let lim = std.num.max(cols, 1)
     out.clear()
     out.push(from)
     if segs.len == 0 || from >= to { return }
@@ -294,7 +297,7 @@ fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut 
                 si += 1
             }
             .Glyph(_) => {
-                if col + seg.width > cols && seg.from > row {
+                if col + seg.width > lim && seg.from > row {
                     row = if brk > row { brk } else { seg.from }
                     out.push(row)
                     col = visual_col_of(s, segs, row, seg.from, hang)
@@ -311,7 +314,7 @@ fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut 
                     let b = bytes[cur]
                     if b >= 32 && b < 127 && (cur + 1 == seg_end || bytes[cur + 1] < 128) {
                         let space = b == ' '
-                        if !space && col + 1 > cols && cur > row {
+                        if !space && col + 1 > lim && cur > row {
                             row = if brk > row { brk } else { cur }
                             out.push(row)
                             col = visual_col_of(s, segs, row, cur, hang)
@@ -324,7 +327,7 @@ fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut 
                     }
                     let c = cell_at_bytes(bytes, s, cur, seg_end, col)
                     let space = b == ' ' || b == '\t'
-                    if !space && col + c.width > cols && cur > row {
+                    if !space && col + c.width > lim && cur > row {
                         row = if brk > row { brk } else { cur }
                         out.push(row)
                         col = visual_col_of(s, segs, row, cur, hang)
@@ -344,6 +347,7 @@ fn wrap_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64, mut 
 /// Counts visual rows of a formatted line without allocating row-start offsets.
 @overflow(wrap)
 priv fn count_wrapped_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, hang: u64) -> u32 {
+    let lim = std.num.max(cols, 1)
     if segs.len == 0 || from >= to { return 1 }
     let bytes: [u8] = s
     let col: u64 = 0
@@ -375,7 +379,7 @@ priv fn count_wrapped_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, h
                 si += 1
             }
             .Glyph(_) => {
-                if col + seg.width > cols && seg.from > row {
+                if col + seg.width > lim && seg.from > row {
                     row = if brk > row { brk } else { seg.from }
                     count += 1
                     col = visual_col_of(s, segs, row, seg.from, hang)
@@ -392,7 +396,7 @@ priv fn count_wrapped_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, h
                     let b = bytes[cur]
                     if b >= 32 && b < 127 && (cur + 1 == seg_end || bytes[cur + 1] < 128) {
                         let space = b == ' '
-                        if !space && col + 1 > cols && cur > row {
+                        if !space && col + 1 > lim && cur > row {
                             row = if brk > row { brk } else { cur }
                             count += 1
                             col = visual_col_of(s, segs, row, cur, hang)
@@ -405,7 +409,7 @@ priv fn count_wrapped_segs(s: str, from: u64, to: u64, segs: [Seg], cols: u64, h
                     }
                     let c = cell_at_bytes(bytes, s, cur, seg_end, col)
                     let space = b == ' ' || b == '\t'
-                    if !space && col + c.width > cols && cur > row {
+                    if !space && col + c.width > lim && cur > row {
                         row = if brk > row { brk } else { cur }
                         count += 1
                         col = visual_col_of(s, segs, row, cur, hang)
@@ -465,10 +469,15 @@ fn Layout.tier_of(l: Layout, line: u64) -> u8 {
     if l.formatted && line < l.tier.len() { l.tier[line] } else { 0 }
 }
 
+fn Layout.fence_of(l: Layout, line: u64) -> u16 {
+    if line < l.fence.len() { l.fence[line] } else { 0 }
+}
+
 fn Layout.cols_for(l: Layout, lv: u8) -> u64 {
-    if !l.formatted || lv == 0 { return l.cols }
+    let base = std.num.max(l.cols, 1)
+    if !l.formatted || lv == 0 { return base }
     let cw = l.scale.tier(lv).cell_w
-    if cw <= 0.0 || l.text_w <= 0.0 { return l.cols }
+    if cw <= 0.0 || l.text_w <= 0.0 { return base }
     std.num.max(8, (l.text_w / cw).to_u64())
 }
 
@@ -821,8 +830,9 @@ fn Layout.set_reveal(mut l: Layout, b: TextBuf, next: Reveal, anchor_line: u64) 
 
 /// Top y position (in points, before scroll/padding) of `line`.
 fn Layout.y_of_line(l: Layout, line: u64, body_cell_h: f32) -> f32 {
-    if !l.formatted { return l.row_of(line).to_f32() * body_cell_h }
-    let blk = line >> BLOCK_SHIFT
+    if !l.formatted || l.rows.is_empty() { return l.row_of(line).to_f32() * body_cell_h }
+    let at = std.num.min(line, l.rows.len())
+    let blk = at >> BLOCK_SHIFT
     let acc: u64 = 0
     let i = blk
     while i > 0 {
@@ -832,7 +842,7 @@ fn Layout.y_of_line(l: Layout, line: u64, body_cell_h: f32) -> f32 {
     let rsl: [u32] = l.rows.view_of()
     let tsl: [u8] = l.tier.view_of()
     let start = blk << BLOCK_SHIFT
-    for k in start..line { acc += line_h_units_of(rsl[k], tsl[k], l.scale) }
+    for k in start..at { acc += line_h_units_of(rsl[k], tsl[k], l.scale) }
     acc.to_f32() / Y_UNIT
 }
 
@@ -914,7 +924,9 @@ fn Layout.line_at(l: Layout, row: u64) -> (u64, u64) {
 
 /// The first row of line `line`.
 fn Layout.row_of(l: Layout, line: u64) -> u64 {
-    let blk = line >> BLOCK_SHIFT
+    if l.rows.is_empty() { return line }
+    let at = std.num.min(line, l.rows.len())
+    let blk = at >> BLOCK_SHIFT
     let first: u64 = 0
     let i = blk
     while i > 0 {
@@ -923,6 +935,6 @@ fn Layout.row_of(l: Layout, line: u64) -> u64 {
     }
     let rsl: [u32] = l.rows.view_of()
     let start = blk << BLOCK_SHIFT
-    for k in start..line { first += rsl[k].to_u64() }
+    for k in start..at { first += rsl[k].to_u64() }
     first
 }
